@@ -395,3 +395,71 @@ pub struct DownloadModelRequest {
     #[serde(default)]
     pub mirror: Option<String>,
 }
+
+/// 单条实时弹幕前端展示记录。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveDanmakuEntry {
+    pub offset_sec: f64,
+    pub timestamp: i64,
+    pub uid: u64,
+    pub user_name: String,
+    pub color: u32,
+    pub text: String,
+}
+
+/// 单条 B 站醒目留言 (SuperChat / SC) 记录。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSuperChatEntry {
+    pub offset_sec: f64,
+    pub timestamp: i64,
+    pub uid: u64,
+    pub user_name: String,
+    pub price_cny: f64,
+    pub duration_sec: u32,
+    pub message: String,
+}
+
+/// 单条付费礼物记录。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveGiftEntry {
+    pub offset_sec: f64,
+    pub timestamp: i64,
+    pub uid: u64,
+    pub user_name: String,
+    pub gift_name: String,
+    pub count: u32,
+    pub price_cny: f64,
+}
+
+/// 单条大航海（舰长/提督/总督）记录。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveGuardEntry {
+    pub offset_sec: f64,
+    pub timestamp: i64,
+    pub uid: u64,
+    pub user_name: String,
+    pub guard_level: u8,
+    pub guard_name: String,
+    pub count: u32,
+    pub price_cny: f64,
+}
+
+/// 直播间实时弹幕、SC、礼物与落盘路径汇总快照。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveEventsSnapshot {
+    pub room_id: u64,
+    pub danmaku_xml_path: Option<String>,
+    pub events_json_path: Option<String>,
+    pub danmaku_count: usize,
+    pub super_chat_count: usize,
+    pub gift_count: usize,
+    pub guard_count: usize,
+    pub recent_danmaku: Vec<LiveDanmakuEntry>,
+    pub super_chats: Vec<LiveSuperChatEntry>,
+    pub guards: Vec<LiveGuardEntry>,
+}

@@ -35,6 +35,7 @@ export function LiveMonitorView(): JSX.Element {
   const activeRoomId = useWorkspaceStore((s) => s.activeRoomId);
   const clips = useWorkspaceStore((s) => s.clips);
   const addClip = useWorkspaceStore((s) => s.addClip);
+  const removeClip = useWorkspaceStore((s) => s.removeClip);
   const upsertLiveRoom = useWorkspaceStore((s) => s.upsertLiveRoom);
   const setActiveRoom = useWorkspaceStore((s) => s.setActiveRoom);
   const setActiveClip = useWorkspaceStore((s) => s.setActiveClip);
@@ -89,10 +90,10 @@ export function LiveMonitorView(): JSX.Element {
     }
     setStartingRec(true);
     try {
-      const outputDir = customRecordingDir.trim();
+      const outputDir = customRecordingDir.trim().replace(/[\\/]+$/, '');
       const updated = await getTauriApiClient().startRecording({
         roomId: activeRoom.roomId,
-        outputDir: outputDir ? `${outputDir}\\${activeRoom.anchorName}` : undefined,
+        outputDir: outputDir || undefined,
         qn: recordingQualityQn,
       });
       upsertLiveRoom(updated);
@@ -117,16 +118,12 @@ export function LiveMonitorView(): JSX.Element {
     setClipping(true);
     try {
       const inputPath =
-        activeRoom.flvPath ?? `recordings/${activeRoom.anchorName}/${activeRoom.anchorName}_part001.flv`;
+        activeRoom.flvPath ??
+        `recordings/${activeRoom.anchorName}-${activeRoom.roomId}/${activeRoom.title}.flv`;
       const title =
-        clipTitle.trim() ||
-        `${activeRoom.anchorName}_无损切片_${Math.round(clipInSec)}s-${Math.round(clipOutSec)}s`;
+        clipTitle.trim() || `${activeRoom.anchorName}_无损切片_${Math.round(clipInSec)}s-${Math.round(clipOutSec)}s`;
       const res = await getTauriApiClient().exportLosslessClip({
-        roomId: activeRoom.roomId,
-        inputPath,
-        startSec: clipInSec,
-        endSec: clipOutSec,
-        title,
+        roomId: activeRoom.roomId, inputPath, startSec: clipInSec, endSec: clipOutSec, title,
       });
       addClip(res.clip);
       setClipTitle('');
@@ -135,6 +132,16 @@ export function LiveMonitorView(): JSX.Element {
       message.error(`无损切片失败：${formatIpcError(err)}`);
     } finally {
       setClipping(false);
+    }
+  };
+
+  const handleDeleteClip = async (clipId: string, title: string): Promise<void> => {
+    try {
+      await getTauriApiClient().removeClip(clipId);
+      removeClip(clipId);
+      message.info(`已删除切片「${title}」`);
+    } catch (err) {
+      message.error(`删除切片失败：${formatIpcError(err)}`);
     }
   };
 
@@ -164,21 +171,10 @@ export function LiveMonitorView(): JSX.Element {
         >
           <div
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => {
-              if (activeRoom?.timeshiftHlsUrl) {
-                hlsPlayer.togglePlay();
-              }
-            }}
+            onClick={() => { if (activeRoom?.timeshiftHlsUrl) hlsPlayer.togglePlay(); }}
             style={{ flex: 1, minHeight: 0, position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: activeRoom?.timeshiftHlsUrl ? 'pointer' : 'default' }}
           >
-            <video
-              ref={videoRef}
-              tabIndex={-1}
-              playsInline
-              muted
-              data-testid="live-hls-video"
-              style={{ width: '100%', height: '100%', objectFit: 'contain', pointerEvents: 'none', display: activeRoom?.timeshiftHlsUrl ? 'block' : 'none' }}
-            />
+            <video ref={videoRef} tabIndex={-1} playsInline muted data-testid="live-hls-video" style={{ width: '100%', height: '100%', objectFit: 'contain', pointerEvents: 'none', display: activeRoom?.timeshiftHlsUrl ? 'block' : 'none' }} />
 
             <div style={{ position: 'absolute', top: 10, left: 12, display: 'flex', gap: 6, flexWrap: 'wrap', zIndex: 2, pointerEvents: 'none' }}>
               <Tag color={activeRoom?.status === 'recording' ? 'magenta' : 'cyan'} style={{ margin: 0 }}>
@@ -235,11 +231,8 @@ export function LiveMonitorView(): JSX.Element {
               onChangeVolume={hlsPlayer.setVolume}
               onJumpLive={() => hlsPlayer.seekTo(Math.max(0, hlsPlayer.bufferedDurationSec - 1))}
               onToggleFullscreen={() => {
-                if (document.fullscreenElement) {
-                  void document.exitFullscreen();
-                } else {
-                  void stageContainerRef.current?.requestFullscreen?.();
-                }
+                if (document.fullscreenElement) void document.exitFullscreen();
+                else void stageContainerRef.current?.requestFullscreen?.();
               }}
             />
           )}
@@ -271,10 +264,7 @@ export function LiveMonitorView(): JSX.Element {
           clipTitle={clipTitle}
           clipping={clipping}
           onSeek={hlsPlayer.seekTo}
-          onChangeRange={(inSec, outSec) => {
-            setClipInSec(inSec);
-            setClipOutSec(outSec);
-          }}
+          onChangeRange={(inSec, outSec) => { setClipInSec(inSec); setClipOutSec(outSec); }}
           onChangeTitle={setClipTitle}
           onMarkInCurrent={markInCurrent}
           onMarkOutCurrent={markOutCurrent}
@@ -285,8 +275,12 @@ export function LiveMonitorView(): JSX.Element {
 
       <LiveClipsQueue
         clips={liveClips}
+        activeRoomId={activeRoom?.roomId ?? null}
+        isRecording={activeRoom?.status === 'recording'}
         onCopyPath={copyText}
+        onDeleteClip={(clipId, title) => void handleDeleteClip(clipId, title)}
         onSendToSubtitle={handleSendToSubtitleWorkbench}
+        onSeek={hlsPlayer.seekTo}
       />
     </main>
   );

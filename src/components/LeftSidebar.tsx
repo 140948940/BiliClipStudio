@@ -1,23 +1,15 @@
 import { useEffect, useState } from 'react';
-import { App as AntdApp, Button, Input, Select, Tag, Tooltip } from 'antd';
-import { FolderOpen, Play, Plus, Radio, Square, Trash2, Wrench } from 'lucide-react';
+import { App as AntdApp, Button, Input, Tag, Tooltip } from 'antd';
+import { FolderOpen, Play, Plus, Radio, Settings, Square, Trash2, Wrench } from 'lucide-react';
 import { formatIpcError, getTauriApiClient } from '../services/tauriApi';
 import { useSettingsStore } from '../stores/useSettingsStore';
 import { useWorkspaceStore } from '../stores/useWorkspaceStore';
 import { STUDIO_TOKENS } from '../theme/antdTheme';
 import { studioStyles } from '../theme/studioStyles';
 import { formatDurationHms } from '../utils/timecode';
+import { RECORDING_QUALITY_OPTIONS } from './StudioSettingsModal';
 
-const RECORDING_QUALITY_OPTIONS = [
-  { label: '原画 (最高码率)', value: 10000 },
-  { label: '4K 超清', value: 20000 },
-  { label: '蓝光 1080P', value: 400 },
-  { label: '超清 720P', value: 250 },
-  { label: '高清', value: 150 },
-  { label: '流畅 (省流量)', value: 80 },
-];
-
-/** 直播监控切片台专属左栏（260px）：仅负责 B 站直播间订阅、录制画质/目录配置、启停与 FLV 修复状态监控。 */
+/** 直播监控切片台专属左栏（260px）：负责 B 站直播间订阅、录制启停与 FLV 修复状态监控（录播目录与画质由顶部全局设置统一管理）。 */
 export function LeftSidebar(): JSX.Element {
   const { message } = AntdApp.useApp();
   const [roomInput, setRoomInput] = useState('');
@@ -29,9 +21,8 @@ export function LeftSidebar(): JSX.Element {
   const removeLiveRoom = useWorkspaceStore((s) => s.removeLiveRoom);
   const setActiveRoom = useWorkspaceStore((s) => s.setActiveRoom);
   const customRecordingDir = useSettingsStore((s) => s.customRecordingDir);
-  const setCustomRecordingDir = useSettingsStore((s) => s.setCustomRecordingDir);
   const recordingQualityQn = useSettingsStore((s) => s.recordingQualityQn);
-  const setRecordingQualityQn = useSettingsStore((s) => s.setRecordingQualityQn);
+  const setSettingsModalOpen = useSettingsStore((s) => s.setSettingsModalOpen);
 
   useEffect(() => {
     let disposed = false;
@@ -76,16 +67,15 @@ export function LeftSidebar(): JSX.Element {
 
   const handleToggleRecording = async (
     roomId: number,
-    anchorName: string,
     isRecording: boolean,
   ): Promise<void> => {
     try {
-      const outputDir = customRecordingDir.trim();
+      const outputDir = customRecordingDir.trim().replace(/[\\/]+$/, '');
       const updated = isRecording
         ? await getTauriApiClient().stopRecording(roomId)
         : await getTauriApiClient().startRecording({
             roomId,
-            outputDir: outputDir ? `${outputDir}\\${anchorName}` : undefined,
+            outputDir: outputDir || undefined,
             qn: recordingQualityQn,
           });
       upsertLiveRoom(updated);
@@ -141,27 +131,31 @@ export function LeftSidebar(): JSX.Element {
         </Button>
       </div>
 
-      <div style={{ padding: '0 10px 10px', display: 'flex', flexDirection: 'column', gap: 6 }}>
-        <Input
-          size="small"
-          prefix={<FolderOpen size={11} color={STUDIO_TOKENS.brandCyan} />}
-          placeholder="录制目录（留空存默认目录）"
-          value={customRecordingDir}
-          onChange={(e) => setCustomRecordingDir(e.target.value)}
-          data-testid="recording-dir-input"
-        />
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <span style={{ fontSize: 11, color: STUDIO_TOKENS.textSecondary, flexShrink: 0 }}>
-            录制画质
+      <div style={{ padding: '0 10px 10px' }}>
+        <div
+          onClick={() => setSettingsModalOpen(true)}
+          data-testid="sidebar-recording-settings-summary"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '5px 8px',
+            borderRadius: 6,
+            backgroundColor: STUDIO_TOKENS.bgContainer,
+            borderStyle: 'solid',
+            borderWidth: 1,
+            borderColor: STUDIO_TOKENS.borderSubtle,
+            cursor: 'pointer',
+            fontSize: 11,
+          }}
+          title={customRecordingDir || '默认录播目录（点击打开全局设置）'}
+        >
+          <FolderOpen size={12} color={STUDIO_TOKENS.brandCyan} style={{ flexShrink: 0 }} />
+          <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: STUDIO_TOKENS.textSecondary }}>
+            {customRecordingDir.trim() || '默认录播目录'} ·{' '}
+            {RECORDING_QUALITY_OPTIONS.find((o) => o.value === recordingQualityQn)?.label.split(' ')[0] ?? '原画'}
           </span>
-          <Select
-            size="small"
-            style={{ flex: 1 }}
-            value={recordingQualityQn}
-            options={RECORDING_QUALITY_OPTIONS}
-            onChange={setRecordingQualityQn}
-            data-testid="recording-quality-select"
-          />
+          <Settings size={11} color={STUDIO_TOKENS.textSecondary} style={{ flexShrink: 0 }} />
         </div>
       </div>
 
@@ -220,40 +214,14 @@ export function LeftSidebar(): JSX.Element {
                   </div>
                 </div>
 
-                <div
-                  style={{
-                    fontSize: 11,
-                    color: STUDIO_TOKENS.textSecondary,
-                    marginBottom: 6,
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
+                <div style={{ fontSize: 11, color: STUDIO_TOKENS.textSecondary, marginBottom: 6, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   #{room.roomId} · {room.title}
                 </div>
 
-                <div
-                  className="bc-tabular"
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    fontSize: 10,
-                    color: STUDIO_TOKENS.textSecondary,
-                    marginBottom: 8,
-                  }}
-                >
+                <div className="bc-tabular" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: STUDIO_TOKENS.textSecondary, marginBottom: 8 }}>
                   <span>{room.bitrateKbps} kbps</span>
                   <span>{formatDurationHms(room.durationSec)}</span>
-                  <span
-                    title="FLV 时间戳修复次数"
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 3,
-                      color: STUDIO_TOKENS.statusWarning,
-                    }}
-                  >
+                  <span title="FLV 时间戳修复次数" style={{ display: 'inline-flex', alignItems: 'center', gap: 3, color: STUDIO_TOKENS.statusWarning }}>
                     <Wrench size={10} />
                     {room.repairedTimestampCount}
                   </span>
@@ -266,7 +234,7 @@ export function LeftSidebar(): JSX.Element {
                   icon={isRec ? <Square size={11} /> : <Play size={11} />}
                   onClick={(e) => {
                     e.stopPropagation();
-                    void handleToggleRecording(room.roomId, room.anchorName, isRec);
+                    void handleToggleRecording(room.roomId, isRec);
                   }}
                 >
                   {isRec ? '停止录制' : '开始录制并开启时移'}

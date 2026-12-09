@@ -1,3 +1,4 @@
+use crate::core::local_server::{needs_browser_mp4_remux, preview_cache_mp4_path};
 use crate::models::schema::{ClipAsset, LiveRoomCard, LiveRoomStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -197,9 +198,23 @@ pub fn build_stream_url_for_path(
             return format!("{base_url}/clips/{}", percent_encode_segment(fname));
         }
     }
+    let serve_path = if needs_browser_mp4_remux(path) {
+        let cache_dir = clips_root
+            .parent()
+            .unwrap_or(clips_root)
+            .join("preview_cache");
+        let cached = preview_cache_mp4_path(path, &cache_dir);
+        if std::fs::metadata(&cached).map(|m| m.len() > 4096).unwrap_or(false) {
+            cached
+        } else {
+            path.to_path_buf()
+        }
+    } else {
+        path.to_path_buf()
+    };
     let token = format!("local-{}", uuid::Uuid::new_v4().simple());
     if let Ok(mut guard) = local_media.lock() {
-        guard.insert(token.clone(), path.to_path_buf());
+        guard.insert(token.clone(), serve_path);
     }
     format!("{base_url}/media/{token}")
 }

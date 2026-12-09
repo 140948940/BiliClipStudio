@@ -126,6 +126,23 @@ impl FlvTimestampRepairer {
         self.segment_index
     }
 
+    /// 当前分段最后输出的时间戳（毫秒），供断线重连后连续喂给本地 HLS 时移管道。
+    pub fn last_output_ts_ms(&self) -> u32 {
+        self.last_output_ts.unwrap_or(0).max(0) as u32
+    }
+
+    /// 断线重连切换至下一个独立分段时重置单连接解析缓冲，保留累计修复计数并推进分段序号。
+    pub fn reset_for_reconnect(&mut self, next_segment_index: u32) {
+        self.buffer.clear();
+        self.header_parsed = false;
+        self.offset_ms = 0;
+        self.last_output_ts = None;
+        self.segment_index = next_segment_index.max(1);
+        self.last_script_tag = None;
+        self.last_audio_seq_header = None;
+        self.last_video_seq_header = None;
+    }
+
     /// 推入一段原始 FLV 网络字节流，返回修复后的分段写入事件。
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<FlvRepairOutput>> {
         self.buffer.extend_from_slice(chunk);
@@ -160,9 +177,16 @@ impl FlvTimestampRepairer {
             if self.buffer.len() < 11 {
                 break;
             }
+            let tag_type_peek = self.buffer[0];
+            if !matches!(tag_type_peek, FLV_TAG_AUDIO | FLV_TAG_VIDEO | FLV_TAG_SCRIPT) {
+                bail!("非法 FLV Tag 类型: {tag_type_peek}");
+            }
             let data_size = ((self.buffer[1] as usize) << 16)
                 | ((self.buffer[2] as usize) << 8)
                 | (self.buffer[3] as usize);
+            if data_size > 32 * 1024 * 1024 {
+                bail!("异常 FLV Tag 体积 ({data_size} bytes)，触发断流重连");
+            }
             let frame_len = 11 + data_size + 4;
             if self.buffer.len() < frame_len {
                 break;
@@ -264,6 +288,55 @@ impl FlvTimestampRepairer {
         self.last_output_ts = Some(candidate);
         candidate.max(0) as u32
     }
+}
+
+/// 从单条 FLV Tag 字节序列中提取 32 位毫秒时间戳（若非 Tag 则返回 `None`）。
+pub fn extract_flv_tag_timestamp_ms(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 15 || &bytes[0..3] == b"FLV" {
+        return None;
+    }
+    let tag_type = bytes[0];
+    if tag_type != FLV_TAG_AUDIO && tag_type != FLV_TAG_VIDEO {
+        return None;
+    }
+    let ts_lower = ((bytes[4] as u32) << 16) | ((bytes[5] as u32) << 8) | (bytes[6] as u32);
+    let ts_ext = (bytes[7] as u32) << 24;
+    Some(ts_ext | ts_lower)
+}
+
+/// 将单条已修复的 FLV Tag 字节流平移时间戳，供断线重连后无中断续写至同一个本地 HLS 时移转封装管道。
+/// 返回 `None` 表示该片段是重连后的重复 FLV 头或 Script 元数据，应跳过以免重置转封装时间轴。
+pub fn rebase_flv_chunk_for_continuous_pipe(
+    bytes: &[u8],
+    ts_offset_ms: u32,
+    skip_header_and_script: bool,
+) -> Option<Vec<u8>> {
+    if bytes.len() >= 3 && &bytes[0..3] == b"FLV" {
+        return if skip_header_and_script {
+            None
+        } else {
+            Some(bytes.to_vec())
+        };
+    }
+    if bytes.len() < 15 {
+        return Some(bytes.to_vec());
+    }
+    let tag_type = bytes[0];
+    if skip_header_and_script && tag_type == FLV_TAG_SCRIPT {
+        return None;
+    }
+    if ts_offset_ms == 0 {
+        return Some(bytes.to_vec());
+    }
+    let mut out = bytes.to_vec();
+    let ts_lower = ((out[4] as u32) << 16) | ((out[5] as u32) << 8) | (out[6] as u32);
+    let ts_ext = (out[7] as u32) << 24;
+    let rebased = (ts_ext | ts_lower).saturating_add(ts_offset_ms);
+    out[4] = ((rebased >> 16) & 0xFF) as u8;
+    out[5] = ((rebased >> 8) & 0xFF) as u8;
+    out[6] = (rebased & 0xFF) as u8;
+    out[7] = ((rebased >> 24) & 0xFF) as u8;
+    Some(out)
 }
 
 /// 解析完整 FLV 字节切片中的所有 Tag（供校验与单测验证输出单调性）。

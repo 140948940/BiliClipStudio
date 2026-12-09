@@ -13,6 +13,7 @@ import type {
   DownloadModelRequest,
   EnrollSpeakerRequest,
   ImportModelPackRequest,
+  LiveEventsSnapshot,
   RegisteredLocalMedia,
   StartRecordingRequest,
   SystemFontItem,
@@ -143,6 +144,30 @@ const browserFallbackClient: TauriApiClient = {
     }
     await fetch(`${LOCAL_MEDIA_SERVER}/api/live/rooms/${roomId}`, { method: 'DELETE' });
   },
+  getRoomLiveEvents: async (roomId: number): Promise<LiveEventsSnapshot> => {
+    const empty: LiveEventsSnapshot = {
+      roomId,
+      danmakuXmlPath: null,
+      eventsJsonPath: null,
+      danmakuCount: 0,
+      superChatCount: 0,
+      giftCount: 0,
+      guardCount: 0,
+      recentDanmaku: [],
+      superChats: [],
+      guards: [],
+    };
+    if (isJsdomEnv()) {
+      return empty;
+    }
+    try {
+      return await fetchLocalJson<LiveEventsSnapshot>(
+        `${LOCAL_MEDIA_SERVER}/api/live/rooms/${roomId}/events`,
+      );
+    } catch {
+      return empty;
+    }
+  },
   listClips: async (): Promise<ClipAsset[]> => {
     if (isJsdomEnv()) {
       return [];
@@ -152,6 +177,14 @@ const browserFallbackClient: TauriApiClient = {
     } catch {
       return [];
     }
+  },
+  removeClip: async (clipId: string): Promise<void> => {
+    if (isJsdomEnv()) {
+      return;
+    }
+    await fetch(`${LOCAL_MEDIA_SERVER}/api/clips/${encodeURIComponent(clipId)}`, {
+      method: 'DELETE',
+    });
   },
   startRecording: async (req: StartRecordingRequest): Promise<LiveRoomCard> => {
     if (isJsdomEnv()) {
@@ -246,6 +279,7 @@ const browserFallbackClient: TauriApiClient = {
   },
   pickLocalVideoFile: async (): Promise<string | null> => null,
   pickLocalFile: async (): Promise<string | null> => null,
+  pickDirectory: async (): Promise<string | null> => null,
   listAiModelAssets: async (): Promise<AiModelAssetStatus[]> => [],
   downloadAiModelAsset: async (req: DownloadModelRequest): Promise<AiModelAssetStatus> => ({
     id: req.assetId,
@@ -458,7 +492,10 @@ const nativeTauriClient: TauriApiClient = {
   listLiveRooms: () => invoke<LiveRoomCard[]>('list_live_rooms'),
   subscribeLiveRoom: (roomId: number) => invoke<LiveRoomCard>('subscribe_live_room', { roomId }),
   removeLiveRoom: (roomId: number) => invoke<void>('remove_live_room', { roomId }),
+  getRoomLiveEvents: (roomId: number) =>
+    invoke<LiveEventsSnapshot>('get_room_live_events', { roomId }),
   listClips: () => invoke<ClipAsset[]>('list_clips'),
+  removeClip: (clipId: string) => invoke<void>('remove_clip', { clipId }),
   startRecording: (req: StartRecordingRequest) => invoke<LiveRoomCard>('start_recording', { req }),
   stopRecording: (roomId: number) => invoke<LiveRoomCard>('stop_recording', { roomId }),
   exportLosslessClip: (req: TimeshiftClipRequest) =>
@@ -487,6 +524,17 @@ const nativeTauriClient: TauriApiClient = {
       directory: false,
       title,
       filters: [{ name: title, extensions }],
+    });
+    if (typeof picked === 'string' && picked.trim().length > 0) {
+      return picked;
+    }
+    return null;
+  },
+  pickDirectory: async (title = '选择录制保存目录'): Promise<string | null> => {
+    const picked = await openFileDialog({
+      multiple: false,
+      directory: true,
+      title,
     });
     if (typeof picked === 'string' && picked.trim().length > 0) {
       return picked;

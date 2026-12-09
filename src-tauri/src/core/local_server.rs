@@ -2,16 +2,19 @@ use crate::core::bili_auth::{
     clear_persisted_bili_auth, generate_bili_qr, load_persisted_bili_auth, logged_out_status,
     persist_bili_auth, poll_bili_qr, verify_bili_cookie,
 };
-use crate::core::ffmpeg::{resolve_ffmpeg_binary, run_lossless_clip};
+use crate::core::danmaku::{md5_hex, DanmakuRecorder};
+use crate::core::ffmpeg::{configure_no_window, resolve_ffmpeg_binary, run_lossless_clip};
 use crate::core::font_scanner::{find_font_file_by_name, scan_all_system_fonts};
 use crate::core::live_recorder::{
-    fetch_bilibili_room_info_with_cookie, prepare_fresh_hls_session, record_flv_stream_to_disk,
-    sanitize_filename_segment,
+    build_recording_file_prefix, build_recording_segment_filename, build_room_recording_dir,
+    fetch_bilibili_room_info_with_cookie, prepare_fresh_hls_session,
+    record_flv_stream_to_disk_with_options, LiveRecordOptions,
 };
 use crate::core::task_manager::TaskManager;
 use crate::models::schema::{
-    ClipAsset, IpcErrorPayload, LiveRoomCard, LiveRoomStatus, RegisteredLocalMedia,
-    StartRecordingRequest, SystemFontItem, TimeshiftClipRequest, TimeshiftClipResult,
+    ClipAsset, IpcErrorPayload, LiveEventsSnapshot, LiveRoomCard, LiveRoomStatus,
+    RegisteredLocalMedia, StartRecordingRequest, SystemFontItem, TimeshiftClipRequest,
+    TimeshiftClipResult,
 };
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -38,6 +41,7 @@ pub struct LocalServerState {
     pub task_manager: TaskManager,
     pub http_client: Client,
     pub rooms: Mutex<HashMap<u64, Arc<Mutex<LiveRoomCard>>>>,
+    pub room_events: Mutex<HashMap<u64, Arc<Mutex<DanmakuRecorder>>>>,
     pub clips: Mutex<Vec<ClipAsset>>,
     pub local_media: Arc<Mutex<HashMap<String, PathBuf>>>,
     pub bili_cookie: Arc<Mutex<Option<String>>>,
@@ -94,6 +98,7 @@ impl LocalServerState {
             task_manager: TaskManager::new(),
             http_client: Client::new(),
             rooms: Mutex::new(HashMap::new()),
+            room_events: Mutex::new(HashMap::new()),
             clips: Mutex::new(Vec::new()),
             local_media,
             bili_cookie,
@@ -107,6 +112,108 @@ impl LocalServerState {
     }
 }
 
+/// 判断本地视频容器是否需要无损转封装为 MP4 才能在桌面 `<video>`（WebView2/Chromium）中流畅播放与拖拽。
+pub fn needs_browser_mp4_remux(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "flv" | "mkv" | "ts" | "avi" | "m2ts")
+}
+
+/// 为非浏览器原生容器（如 B 站录播 `.flv`、`.mkv`、`.ts`）计算确定性预览缓存路径。
+pub fn preview_cache_mp4_path(input_path: &Path, cache_dir: &Path) -> PathBuf {
+    let (len, mtime) = std::fs::metadata(input_path)
+        .map(|m| {
+            let secs = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (m.len(), secs)
+        })
+        .unwrap_or((0, 0));
+    let key = md5_hex(format!("{}|{}|{}", input_path.to_string_lossy(), len, mtime).as_bytes());
+    cache_dir.join(format!("{key}.mp4"))
+}
+
+/// 将本地 `.flv`/`.mkv`/`.ts` 录播通过隐藏窗口 FFmpeg 无损秒速转封装（`-c copy -movflags +faststart`）为 `.mp4` 缓存，
+/// 彻底解决字幕工作台导入本地录播无法播放或无法拖拽进度条的问题（原 `.flv` 文件保持不变）。
+pub async fn ensure_browser_playable_mp4(input_path: &Path, cache_dir: &Path) -> PathBuf {
+    if !needs_browser_mp4_remux(input_path) || !input_path.is_file() {
+        return input_path.to_path_buf();
+    }
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return input_path.to_path_buf();
+    }
+    let cached = preview_cache_mp4_path(input_path, cache_dir);
+    if std::fs::metadata(&cached).map(|m| m.len() > 4096).unwrap_or(false) {
+        return cached;
+    }
+
+    let tmp_out = cached.with_extension("remux.tmp.mp4");
+    let ffmpeg = resolve_ffmpeg_binary();
+    let run_remux = |audio_codec: &str| {
+        let mut cmd = tokio::process::Command::new(&ffmpeg);
+        configure_no_window(&mut cmd);
+        cmd.kill_on_drop(true);
+        cmd.args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            &input_path.to_string_lossy(),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            audio_codec,
+            "-movflags",
+            "+faststart",
+            &tmp_out.to_string_lossy(),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        cmd
+    };
+
+    let ok_copy = run_remux("copy")
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let ok = if ok_copy && std::fs::metadata(&tmp_out).map(|m| m.len() > 4096).unwrap_or(false) {
+        true
+    } else {
+        let _ = std::fs::remove_file(&tmp_out);
+        run_remux("aac")
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false)
+            && std::fs::metadata(&tmp_out).map(|m| m.len() > 4096).unwrap_or(false)
+    };
+
+    if ok {
+        if std::fs::rename(&tmp_out, &cached).is_ok() {
+            return cached;
+        }
+        if std::fs::copy(&tmp_out, &cached).is_ok() {
+            let _ = std::fs::remove_file(&tmp_out);
+            return cached;
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_out);
+    input_path.to_path_buf()
+}
+
 /// 将本地磁盘视频文件注册至本地 HTTP Range 流媒体映射表，供 `<video>` 流畅预览播放。
 pub fn register_local_media_path(
     local_media: &Arc<Mutex<HashMap<String, PathBuf>>>,
@@ -115,14 +222,29 @@ pub fn register_local_media_path(
 ) -> anyhow::Result<RegisteredLocalMedia> {
     let trimmed = video_path.trim().trim_matches('"').trim_matches('\'');
     let path = PathBuf::from(trimmed);
-    if !path.is_file() {
-        anyhow::bail!("未找到本地视频文件: {trimmed}");
+    register_local_media_with_playable(local_media, base_url, &path, &path)
+}
+
+/// 将原始视频路径及其浏览器可播放路径（如 `.flv` 对应的无损 `.mp4` 预览缓存）注册至本地 Range 流媒体服务。
+pub fn register_local_media_with_playable(
+    local_media: &Arc<Mutex<HashMap<String, PathBuf>>>,
+    base_url: &str,
+    original_path: &Path,
+    playable_path: &Path,
+) -> anyhow::Result<RegisteredLocalMedia> {
+    if !original_path.is_file() {
+        anyhow::bail!("未找到本地视频文件: {}", original_path.display());
     }
+    let serve_path = if playable_path.is_file() {
+        playable_path.to_path_buf()
+    } else {
+        original_path.to_path_buf()
+    };
     let token = format!("local-{}", uuid::Uuid::new_v4().simple());
     if let Ok(mut guard) = local_media.lock() {
-        guard.insert(token.clone(), path.clone());
+        guard.insert(token.clone(), serve_path);
     }
-    let title = path
+    let title = original_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("本地视频")
@@ -130,7 +252,7 @@ pub fn register_local_media_path(
     Ok(RegisteredLocalMedia {
         stream_url: format!("{base_url}/media/{token}"),
         title,
-        video_path: path.to_string_lossy().to_string(),
+        video_path: original_path.to_string_lossy().to_string(),
     })
 }
 
@@ -196,11 +318,13 @@ pub fn build_local_router(state: Arc<LocalServerState>) -> Router {
         .route("/api/fonts", get(handle_list_fonts))
         .route("/api/live/rooms", get(handle_list_rooms))
         .route("/api/live/rooms/{room_id}", delete(handle_remove_room))
+        .route("/api/live/rooms/{room_id}/events", get(handle_get_room_events))
         .route("/api/live/subscribe", post(handle_subscribe_room))
         .route("/api/live/start", post(handle_start_recording))
         .route("/api/live/stop", post(handle_stop_recording))
         .route("/api/live/clip", post(handle_export_clip))
         .route("/api/clips", get(handle_list_clips))
+        .route("/api/clips/{clip_id}", delete(handle_remove_clip))
         .route("/api/media/register", post(handle_register_local_media))
         .route("/api/bili/status", get(handle_bili_status))
         .route("/api/bili/qr/generate", post(handle_bili_qr_generate))
@@ -231,12 +355,15 @@ async fn handle_list_fonts(State(state): State<Arc<LocalServerState>>) -> Json<V
 }
 
 async fn handle_list_rooms(State(state): State<Arc<LocalServerState>>) -> Json<Vec<LiveRoomCard>> {
-    let mut out = Vec::new();
-    if let Ok(guard) = state.rooms.lock() {
-        for arc in guard.values() {
-            if let Ok(card) = arc.lock() {
-                out.push(card.clone());
-            }
+    let room_arcs: Vec<Arc<Mutex<LiveRoomCard>>> = state
+        .rooms
+        .lock()
+        .map(|g| g.values().cloned().collect())
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(room_arcs.len());
+    for arc in room_arcs {
+        if let Ok(card) = arc.lock() {
+            out.push(card.clone());
         }
     }
     out.sort_by_key(|r| r.room_id);
@@ -246,6 +373,26 @@ async fn handle_list_rooms(State(state): State<Arc<LocalServerState>>) -> Json<V
 async fn handle_list_clips(State(state): State<Arc<LocalServerState>>) -> Json<Vec<ClipAsset>> {
     let list = state.clips.lock().map(|g| g.clone()).unwrap_or_default();
     Json(list)
+}
+
+async fn handle_remove_clip(
+    State(state): State<Arc<LocalServerState>>,
+    AxumPath(clip_id): AxumPath<String>,
+) -> Response {
+    let removed = state.clips.lock().ok().and_then(|mut guard| {
+        let pos = guard.iter().position(|c| c.clip_id == clip_id);
+        pos.map(|idx| guard.remove(idx))
+    });
+    if let Some(clip) = removed {
+        let clip_path = PathBuf::from(&clip.video_path);
+        if clip_path.starts_with(&state.clips_root) && clip_path.is_file() {
+            let _ = std::fs::remove_file(&clip_path);
+        }
+        if let Ok(mut media_guard) = state.local_media.lock() {
+            media_guard.retain(|_, p| p != &clip_path);
+        }
+    }
+    Json(serde_json::json!({ "deleted": true })).into_response()
 }
 
 async fn handle_subscribe_room(
@@ -263,7 +410,8 @@ async fn handle_subscribe_room(
     )
     .await {
         Ok(info) => {
-            let anchor_dir = sanitize_filename_segment(&info.anchor_name, &format!("room_{}", info.real_room_id));
+            let room_dir =
+                build_room_recording_dir(&state.recordings_root, &info.anchor_name, info.real_room_id);
             LiveRoomCard {
                 room_id: info.real_room_id,
                 anchor_name: info.anchor_name,
@@ -278,13 +426,7 @@ async fn handle_subscribe_room(
                 repaired_timestamp_count: 0,
                 segment_count: 0,
                 timeshift_hls_url: None,
-                save_dir: Some(
-                    state
-                        .recordings_root
-                        .join(anchor_dir)
-                        .to_string_lossy()
-                        .to_string(),
-                ),
+                save_dir: Some(room_dir.to_string_lossy().to_string()),
                 flv_path: None,
                 recording_task_id: None,
                 danmaku_density: Vec::new(),
@@ -351,15 +493,17 @@ async fn handle_start_recording(
             .into_response();
     };
 
-    let anchor_dir = sanitize_filename_segment(&info.anchor_name, &format!("room_{}", info.real_room_id));
-    let output_dir = req
+    let base_root = req
         .output_dir
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| state.recordings_root.join(&anchor_dir));
+        .unwrap_or_else(|| state.recordings_root.clone());
+    let output_dir = build_room_recording_dir(&base_root, &info.anchor_name, info.real_room_id);
     let (session_id, hls_room_dir) = prepare_fresh_hls_session(&state.hls_root, info.real_room_id);
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let first_flv = output_dir.join(format!("{anchor_dir}_{stamp}_part001.flv"));
+    let file_prefix =
+        build_recording_file_prefix(&info.title, &info.anchor_name, info.real_room_id, &stamp);
+    let first_flv = output_dir.join(build_recording_segment_filename(&file_prefix, 1));
 
     let task_id = format!("rec-{}-{}", info.real_room_id, uuid::Uuid::new_v4().simple());
     let token = state.task_manager.register(&task_id);
@@ -382,21 +526,29 @@ async fn handle_start_recording(
     };
 
     let room_arc = Arc::new(Mutex::new(card.clone()));
-    if let Ok(mut guard) = state.rooms.lock() {
-        if let Some(prev_arc) = guard.get(&info.real_room_id) {
-            if let Ok(prev_card) = prev_arc.lock() {
-                if let Some(prev_tid) = &prev_card.recording_task_id {
-                    state.task_manager.cancel(prev_tid);
-                }
+    let prev_arc = state.rooms.lock().ok().and_then(|g| g.get(&info.real_room_id).cloned());
+    if let Some(prev_arc) = prev_arc {
+        if let Ok(prev_card) = prev_arc.lock() {
+            if let Some(prev_tid) = &prev_card.recording_task_id {
+                state.task_manager.cancel(prev_tid);
             }
         }
+    }
+    if let Ok(mut guard) = state.rooms.lock() {
         guard.insert(info.real_room_id, room_arc.clone());
+    }
+
+    let danmaku_recorder = Arc::new(Mutex::new(DanmakuRecorder::new(info.real_room_id)));
+    if let Ok(mut ev_guard) = state.room_events.lock() {
+        ev_guard.insert(info.real_room_id, danmaku_recorder.clone());
     }
 
     let client = state.http_client.clone();
     let manager = state.task_manager.clone();
+    let record_cookie = cookie.clone();
+    let record_qn = req.qn;
     tokio::spawn(async move {
-        let res = record_flv_stream_to_disk(
+        let res = record_flv_stream_to_disk_with_options(
             client,
             flv_url,
             info.real_room_id,
@@ -404,6 +556,13 @@ async fn handle_start_recording(
             Some(hls_room_dir),
             room_arc.clone(),
             token,
+            LiveRecordOptions {
+                cookie: record_cookie,
+                preferred_qn: record_qn,
+                danmaku_recorder: Some(danmaku_recorder),
+                on_ready: None,
+                auto_reconnect: true,
+            },
         )
         .await;
         manager.complete(&task_id);
@@ -414,6 +573,8 @@ async fn handle_start_recording(
                 LiveRoomStatus::Error
             };
             c.recording_task_id = None;
+            c.timeshift_hls_url = None;
+            c.bitrate_kbps = 0;
         }
     });
 
@@ -603,7 +764,20 @@ async fn handle_register_local_media(
     State(state): State<Arc<LocalServerState>>,
     Json(payload): Json<RegisterMediaPayload>,
 ) -> Response {
-    match register_local_media_path(&state.local_media, &state.base_url, &payload.video_path) {
+    let trimmed = payload.video_path.trim().trim_matches('"').trim_matches('\'');
+    let orig_path = PathBuf::from(trimmed);
+    let cache_dir = state
+        .clips_root
+        .parent()
+        .unwrap_or(&state.clips_root)
+        .join("preview_cache");
+    let playable_path = ensure_browser_playable_mp4(&orig_path, &cache_dir).await;
+    match register_local_media_with_playable(
+        &state.local_media,
+        &state.base_url,
+        &orig_path,
+        &playable_path,
+    ) {
         Ok(reg) => Json(reg).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -834,7 +1008,38 @@ async fn handle_remove_room(
             }
         }
     }
+    if let Ok(mut ev_guard) = state.room_events.lock() {
+        ev_guard.remove(&room_id);
+    }
     Json(serde_json::json!({ "deleted": true })).into_response()
+}
+
+async fn handle_get_room_events(
+    State(state): State<Arc<LocalServerState>>,
+    AxumPath(room_id): AxumPath<u64>,
+) -> Json<LiveEventsSnapshot> {
+    let recorder = state
+        .room_events
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&room_id).cloned());
+    if let Some(rec) = recorder {
+        if let Ok(dm) = rec.lock() {
+            return Json(dm.snapshot());
+        }
+    }
+    Json(LiveEventsSnapshot {
+        room_id,
+        danmaku_xml_path: None,
+        events_json_path: None,
+        danmaku_count: 0,
+        super_chat_count: 0,
+        gift_count: 0,
+        guard_count: 0,
+        recent_danmaku: Vec::new(),
+        super_chats: Vec::new(),
+        guards: Vec::new(),
+    })
 }
 
 /// 从 `start_port` 开始依次探测 `n, n+1, n+2, ...` 第一个可用本地回环 TCP 端口（全部被占时回退系统随机端口）。

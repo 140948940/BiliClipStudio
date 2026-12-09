@@ -1,15 +1,18 @@
 import { useState } from 'react';
 import { Button, Progress, Segmented, Tag } from 'antd';
-import { Cpu, Mic, Radio, Scissors, Sparkles, UserCheck, UserRound } from 'lucide-react';
+import { Cpu, Mic, Radio, Scissors, Settings, Sparkles, UserCheck, UserRound } from 'lucide-react';
+import { useSettingsStore } from '../stores/useSettingsStore';
 import { useWorkspaceStore } from '../stores/useWorkspaceStore';
 import { STUDIO_TOKENS } from '../theme/antdTheme';
 import { studioStyles } from '../theme/studioStyles';
 import type { StudioMode } from '../types/project';
 import { BiliLoginModal } from './BiliLoginModal';
+import { StudioSettingsModal } from './StudioSettingsModal';
 
 /** 48px 顶部专业导航栏：Logo、三大工作模式切换、B站登录状态与 AI/编码器硬件状态胶囊。 */
 export function TopNavBar(): JSX.Element {
   const [loginOpen, setLoginOpen] = useState(false);
+  const setSettingsModalOpen = useSettingsStore((s) => s.setSettingsModalOpen);
   const mode = useWorkspaceStore((s) => s.mode);
   const setMode = useWorkspaceStore((s) => s.setMode);
   const workerHealth = useWorkspaceStore((s) => s.workerHealth);
@@ -138,6 +141,16 @@ export function TopNavBar(): JSX.Element {
 
         <Button
           size="small"
+          icon={<Settings size={12} />}
+          onClick={() => setSettingsModalOpen(true)}
+          data-testid="open-settings-btn"
+          title="配置全局录播目录、默认画质与压制质量"
+        >
+          设置
+        </Button>
+
+        <Button
+          size="small"
           type={biliAuth.loggedIn ? 'default' : 'primary'}
           ghost={!biliAuth.loggedIn}
           icon={biliAuth.loggedIn ? <UserCheck size={12} /> : <UserRound size={12} />}
@@ -179,6 +192,7 @@ export function TopNavBar(): JSX.Element {
       </div>
 
       <BiliLoginModal open={loginOpen} onClose={() => setLoginOpen(false)} />
+      <StudioSettingsModal />
     </header>
   );
 }

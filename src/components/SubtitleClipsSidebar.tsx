@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
-import { App as AntdApp, Button, Input, Tag } from 'antd';
-import { Film, FolderOpen, FolderPlus, Radio } from 'lucide-react';
+import { App as AntdApp, Button, Input, Tag, Tooltip } from 'antd';
+import { Film, FolderOpen, FolderPlus, Radio, Trash2 } from 'lucide-react';
 import { formatIpcError, getTauriApiClient } from '../services/tauriApi';
 import { usePlaybackStore } from '../stores/usePlaybackStore';
 import { useWorkspaceStore } from '../stores/useWorkspaceStore';
@@ -20,8 +20,11 @@ export function SubtitleClipsSidebar(): JSX.Element {
   const clips = useWorkspaceStore((s) => s.clips);
   const activeClipId = useWorkspaceStore((s) => s.activeClipId);
   const addClip = useWorkspaceStore((s) => s.addClip);
+  const removeClip = useWorkspaceStore((s) => s.removeClip);
+  const setClips = useWorkspaceStore((s) => s.setClips);
   const setActiveClip = useWorkspaceStore((s) => s.setActiveClip);
   const setMode = useWorkspaceStore((s) => s.setMode);
+  const remuxedPathsRef = useRef<Set<string>>(new Set());
 
   const registerAndAddLocalPath = async (rawPath: string): Promise<void> => {
     const clean = rawPath.trim().replace(/^["']|["']$/g, '');
@@ -30,8 +33,13 @@ export function SubtitleClipsSidebar(): JSX.Element {
       return;
     }
     setImporting(true);
+    const isFlvLike = /\.(flv|mkv|ts|avi|m2ts)$/i.test(clean);
+    if (isFlvLike) {
+      message.loading({ content: '正在无损转封装本地录播以便流畅预览...', key: 'remux-local', duration: 0 });
+    }
     try {
       const reg = await getTauriApiClient().registerLocalVideo(clean);
+      remuxedPathsRef.current.add(reg.videoPath.toLowerCase());
       const newClip = {
         clipId: `local-${Date.now()}`,
         title: reg.title,
@@ -51,11 +59,47 @@ export function SubtitleClipsSidebar(): JSX.Element {
       usePlaybackStore.getState().setCurrentTime(0);
       usePlaybackStore.getState().setMediaMetrics(newClip.durationSec, newClip.fps);
       setLocalVideoPath('');
+      if (isFlvLike) {
+        message.destroy('remux-local');
+      }
       message.success(`已导入本地视频：${reg.title}`);
     } catch (err) {
+      if (isFlvLike) {
+        message.destroy('remux-local');
+      }
       message.error(`导入本地视频失败：${formatIpcError(err)}`);
     } finally {
       setImporting(false);
+    }
+  };
+
+  const handleDeleteClip = async (clipId: string, title: string): Promise<void> => {
+    try {
+      await getTauriApiClient().removeClip(clipId);
+      removeClip(clipId);
+      message.info(`已删除素材「${title}」`);
+    } catch (err) {
+      message.error(`删除素材失败：${formatIpcError(err)}`);
+    }
+  };
+
+  const handleSelectClip = async (clip: (typeof clips)[number]): Promise<void> => {
+    setActiveClip(clip.clipId);
+    usePlaybackStore.getState().setPlaying(false);
+    usePlaybackStore.getState().setCurrentTime(0);
+    usePlaybackStore.getState().setMediaMetrics(clip.durationSec, clip.fps);
+    const key = clip.videoPath.toLowerCase();
+    if (/\.(flv|mkv|ts|avi|m2ts)$/i.test(clip.videoPath) && !remuxedPathsRef.current.has(key)) {
+      remuxedPathsRef.current.add(key);
+      try {
+        const reg = await getTauriApiClient().registerLocalVideo(clip.videoPath);
+        if (reg.streamUrl && reg.streamUrl !== clip.streamUrl) {
+          const latest = useWorkspaceStore.getState().clips;
+          setClips(latest.map((c) => (c.clipId === clip.clipId ? { ...c, streamUrl: reg.streamUrl } : c)));
+        }
+      } catch (err) {
+        console.warn('本地录播预览转封装刷新失败:', err);
+      }
     }
   };
 
@@ -195,34 +239,27 @@ export function SubtitleClipsSidebar(): JSX.Element {
             <div
               key={clip.clipId}
               data-testid={`clip-item-${clip.clipId}`}
-              onClick={() => {
-                setActiveClip(clip.clipId);
-                usePlaybackStore.getState().setPlaying(false);
-                usePlaybackStore.getState().setCurrentTime(0);
-                usePlaybackStore.getState().setMediaMetrics(clip.durationSec, clip.fps);
-              }}
-              style={{
-                padding: '8px 10px',
-                borderRadius: 6,
-                backgroundColor: active ? STUDIO_TOKENS.bgElevated : STUDIO_TOKENS.bgContainer,
-                borderStyle: 'solid',
-                borderWidth: 1,
-                borderColor: active ? STUDIO_TOKENS.brandPink : STUDIO_TOKENS.borderSubtle,
-                cursor: 'pointer',
-              }}
+              onClick={() => void handleSelectClip(clip)}
+              style={{ padding: '8px 10px', borderRadius: 6, backgroundColor: active ? STUDIO_TOKENS.bgElevated : STUDIO_TOKENS.bgContainer, borderStyle: 'solid', borderWidth: 1, borderColor: active ? STUDIO_TOKENS.brandPink : STUDIO_TOKENS.borderSubtle, cursor: 'pointer' }}
             >
-              <div
-                style={{
-                  fontSize: 12,
-                  fontWeight: 500,
-                  marginBottom: 4,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-                title={clip.title}
-              >
-                {clip.title}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginBottom: 4 }}>
+                <div style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }} title={clip.title}>
+                  {clip.title}
+                </div>
+                <Tooltip title="删除素材">
+                  <Button
+                    size="small"
+                    type="text"
+                    danger
+                    icon={<Trash2 size={11} />}
+                    data-testid={`sidebar-delete-clip-btn-${clip.clipId}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleDeleteClip(clip.clipId, clip.title);
+                    }}
+                    style={{ width: 20, height: 20, padding: 0, flexShrink: 0 }}
+                  />
+                </Tooltip>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
                 <Tag color={isFromLive ? 'magenta' : 'blue'} style={{ margin: 0, fontSize: 10, lineHeight: '16px' }}>

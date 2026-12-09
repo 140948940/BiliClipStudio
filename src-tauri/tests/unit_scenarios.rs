@@ -501,3 +501,251 @@ fn model_downloader_catalog_mirror_urls_and_local_detection() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn danmaku_sc_gift_guard_parsing_wbi_md5_and_disk_flush() {
+    use biliclip_studio_lib::core::danmaku::{
+        derive_wbi_mixin_key, ingest_bilibili_json_message, md5_hex, DanmakuRecorder,
+    };
+
+    // 1. RFC-1321 MD5 标准向量 & WBI Mixin Key 验证
+    assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+    assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+    let mixin = derive_wbi_mixin_key(
+        "7cd084941338484aae1ad9425b84077c",
+        "4932caff0ff746eab6f01bf08b70ac45",
+    );
+    assert_eq!(mixin.len(), 32);
+    assert_eq!(mixin, "ea1db124af3c7062474693fa704f4ff8");
+
+    // 2. 弹幕 + SC + 付费礼物 + 上舰 JSON 统一解析、BililiveRecorder XML 与 JSON 落盘
+    let mut rec = DanmakuRecorder::new(22625027);
+    let dm_json = r#"{"cmd":"DANMU_MSG","info":[[0,1,25,16750899,1733558405000],"乃琳太棒了!",[10086,"奶淇琳A"]]}"#;
+    let sc_json = r##"{"cmd":"SUPER_CHAT_MESSAGE","data":{"uid":202601,"user_info":{"uname":"超级奶淇琳"},"price":50,"time":120,"start_time":1733558410,"background_color":"#EDF5FF","message":"今天这首歌太好听了！"}}"##;
+    let gift_json = r#"{"cmd":"SEND_GIFT","data":{"uid":303,"uname":"送礼观众","giftName":"小花花","num":3,"coin_type":"gold","total_coin":3000,"timestamp":1733558420}}"#;
+    let guard_json = r#"{"cmd":"GUARD_BUY","data":{"uid":404,"username":"新舰长","guard_level":3,"gift_name":"舰长","num":1,"price":198000,"start_time":1733558430}}"#;
+
+    ingest_bilibili_json_message(dm_json, 12.5, &mut rec);
+    ingest_bilibili_json_message(sc_json, 25.0, &mut rec);
+    ingest_bilibili_json_message(gift_json, 30.0, &mut rec);
+    ingest_bilibili_json_message(guard_json, 45.0, &mut rec);
+
+    let temp_dir = std::env::temp_dir().join(format!("biliclip_dm_{}", uuid::Uuid::new_v4()));
+    let xml_path = temp_dir.join("乃琳Queen_danmaku.xml");
+    let json_path = temp_dir.join("乃琳Queen_events.json");
+    rec.set_output_paths(
+        xml_path.to_string_lossy().to_string(),
+        json_path.to_string_lossy().to_string(),
+    );
+    rec.flush_to_disk(&xml_path, &json_path)
+        .expect("flush danmaku xml and events json");
+
+    let xml = std::fs::read_to_string(&xml_path).expect("read xml");
+    assert!(xml.contains("乃琳太棒了!"));
+    assert!(xml.contains("<sc ts=\"25.000\" user=\"超级奶淇琳\" uid=\"202601\" price=\"50.00\" time=\"120\">今天这首歌太好听了！</sc>"));
+    assert!(xml.contains("<gift ts=\"30.000\" user=\"送礼观众\" uid=\"303\" giftname=\"小花花\" giftcount=\"3\" cny=\"3.00\"/>"));
+    assert!(xml.contains("<guard ts=\"45.000\" user=\"新舰长\" uid=\"404\" level=\"3\" count=\"1\" cny=\"198.00\"/>"));
+
+    let json_str = std::fs::read_to_string(&json_path).expect("read events json");
+    let parsed_json: serde_json::Value = serde_json::from_str(&json_str).expect("parse events json");
+    assert_eq!(parsed_json["danmakuCount"], 1);
+    assert_eq!(parsed_json["superChatCount"], 1);
+    assert_eq!(parsed_json["giftCount"], 1);
+    assert_eq!(parsed_json["guardCount"], 1);
+
+    let snap = rec.snapshot();
+    assert_eq!(snap.super_chats.len(), 1);
+    assert_eq!(snap.super_chats[0].user_name, "超级奶淇琳");
+    assert_eq!(snap.guards.len(), 1);
+    assert_eq!(snap.guards[0].guard_name, "舰长");
+    assert_eq!(snap.recent_danmaku.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn bililive_recorder_cdn_host_rotation_and_reconnect_flv_rebasing() {
+    use biliclip_studio_lib::core::flv_repair::{
+        rebase_flv_chunk_for_continuous_pipe, FlvTag, FlvTimestampRepairer, FLV_HEADER_WITH_PREV0,
+        FLV_TAG_SCRIPT, FLV_TAG_VIDEO,
+    };
+    use biliclip_studio_lib::core::live_recorder::extract_preferred_stream_url_with_host_index;
+
+    let play_json = r#"{
+        "data": {
+            "playurl_info": {
+                "playurl": {
+                    "stream": [{
+                        "format": [{
+                            "format_name": "flv",
+                            "codec": [{
+                                "codec_name": "avc",
+                                "base_url": "/live-bvc/test.flv?",
+                                "url_info": [
+                                    { "host": "https://cdn-a.bilivideo.com", "extra": "t=1" },
+                                    { "host": "https://cdn-b.bilivideo.com", "extra": "t=2" }
+                                ]
+                            }]
+                        }]
+                    }]
+                }
+            }
+        }
+    }"#;
+    let url0 = extract_preferred_stream_url_with_host_index(play_json, 0).expect("host 0");
+    let url1 = extract_preferred_stream_url_with_host_index(play_json, 1).expect("host 1");
+    let url2 = extract_preferred_stream_url_with_host_index(play_json, 2).expect("host wrap");
+    assert_eq!(url0, "https://cdn-a.bilivideo.com/live-bvc/test.flv?t=1");
+    assert_eq!(url1, "https://cdn-b.bilivideo.com/live-bvc/test.flv?t=2");
+    assert_eq!(url2, url0);
+
+    // 验证断线重连后：FLV 修复器递增分段序号且保留修复计数，连续 HLS 管道跳过重复头/脚本并平移时间戳
+    let mut repairer = FlvTimestampRepairer::default();
+    let mut seg1_bytes = FLV_HEADER_WITH_PREV0.to_vec();
+    seg1_bytes.extend_from_slice(&FlvTag {
+        tag_type: FLV_TAG_VIDEO,
+        timestamp_ms: 1000,
+        stream_id: [0, 0, 0],
+        payload: vec![0x17, 0x01, 0x00],
+    }.to_bytes());
+    seg1_bytes.extend_from_slice(&FlvTag {
+        tag_type: FLV_TAG_VIDEO,
+        timestamp_ms: 500, // 触发 1 次回退修复
+        stream_id: [0, 0, 0],
+        payload: vec![0x27, 0x01, 0x00],
+    }.to_bytes());
+    let _ = repairer.push_bytes(&seg1_bytes).expect("push seg1");
+    assert_eq!(repairer.repaired_timestamp_count(), 1);
+    assert_eq!(repairer.last_output_ts_ms(), 33);
+
+    repairer.reset_for_reconnect(2);
+    assert_eq!(repairer.segment_count(), 2);
+    assert_eq!(repairer.repaired_timestamp_count(), 1);
+
+    assert!(rebase_flv_chunk_for_continuous_pipe(&FLV_HEADER_WITH_PREV0, 1000, true).is_none());
+    let script_tag = FlvTag {
+        tag_type: FLV_TAG_SCRIPT,
+        timestamp_ms: 0,
+        stream_id: [0, 0, 0],
+        payload: vec![0x02, 0x00, 0x01, b'a'],
+    }
+    .to_bytes();
+    assert!(rebase_flv_chunk_for_continuous_pipe(&script_tag, 1000, true).is_none());
+
+    let video_tag = FlvTag {
+        tag_type: FLV_TAG_VIDEO,
+        timestamp_ms: 40,
+        stream_id: [0, 0, 0],
+        payload: vec![0x17, 0x01, 0x00],
+    }
+    .to_bytes();
+    let rebased = rebase_flv_chunk_for_continuous_pipe(&video_tag, 1000, true).expect("rebased video");
+    let ts_lower = ((rebased[4] as u32) << 16) | ((rebased[5] as u32) << 8) | (rebased[6] as u32);
+    let ts_ext = (rebased[7] as u32) << 24;
+    assert_eq!(ts_ext | ts_lower, 1040);
+}
+
+#[test]
+fn recording_path_naming_convention_and_local_flv_preview_remux() {
+    use biliclip_studio_lib::core::ffmpeg::resolve_ffmpeg_binary;
+    use biliclip_studio_lib::core::live_recorder::{
+        build_recording_file_prefix, build_recording_segment_filename, build_room_recording_dir,
+    };
+    use biliclip_studio_lib::core::local_server::{
+        ensure_browser_playable_mp4, needs_browser_mp4_remux, register_local_media_with_playable,
+    };
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    // 1. 验证录播目录与文件名规范：{自定义录播目录}/{主播名称}-{roomid}/{直播标题}_{时间}.flv
+    let base = Path::new("F:\\A-SOUL录播");
+    let room_dir = build_room_recording_dir(base, "乃琳Queen", 22625027);
+    assert_eq!(room_dir, base.join("乃琳Queen-22625027"));
+
+    let prefix = build_recording_file_prefix(
+        "【突击】从一开始聊:鸣潮/测试?",
+        "乃琳Queen",
+        22625027,
+        "20261209_223000",
+    );
+    assert_eq!(prefix, "【突击】从一开始聊_鸣潮_测试__20261209_223000");
+    assert_eq!(
+        build_recording_segment_filename(&prefix, 1),
+        "【突击】从一开始聊_鸣潮_测试__20261209_223000.flv"
+    );
+    assert_eq!(
+        build_recording_segment_filename(&prefix, 2),
+        "【突击】从一开始聊_鸣潮_测试__20261209_223000_part002.flv"
+    );
+
+    // 2. 验证字幕工作台导入本地 .flv 录播自动无损转封装为可播放 .mp4 缓存
+    assert!(needs_browser_mp4_remux(Path::new("demo.flv")));
+    assert!(!needs_browser_mp4_remux(Path::new("demo.mp4")));
+
+    let temp_dir = std::env::temp_dir().join(format!("biliclip_remux_{}", uuid::Uuid::new_v4()));
+    let cache_dir = temp_dir.join("preview_cache");
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let flv_path = temp_dir.join("乃琳录播测试.flv");
+
+    let ffmpeg = resolve_ffmpeg_binary();
+    let status = std::process::Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x121316:s=320x180:r=30:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-f",
+            "flv",
+            flv_path.to_str().expect("utf8 path"),
+        ])
+        .status()
+        .expect("synthesize test flv");
+    assert!(status.success(), "ffmpeg 合成测试 FLV 失败");
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let playable = rt.block_on(ensure_browser_playable_mp4(&flv_path, &cache_dir));
+    assert_eq!(
+        playable.extension().and_then(|e| e.to_str()),
+        Some("mp4"),
+        "FLV 应无损转封装为 .mp4 缓存供字幕工作台 <video> 播放"
+    );
+    let mp4_bytes = std::fs::read(&playable).expect("read cached mp4");
+    assert!(mp4_bytes.len() > 4096);
+    assert!(mp4_bytes.windows(4).any(|w| w == b"ftyp"), "输出文件应为标准 MP4");
+
+    let local_media = Arc::new(Mutex::new(HashMap::new()));
+    let reg = register_local_media_with_playable(
+        &local_media,
+        "http://127.0.0.1:18420",
+        &flv_path,
+        &playable,
+    )
+    .expect("register playable flv");
+    assert_eq!(reg.video_path, flv_path.to_string_lossy());
+    assert!(reg.stream_url.starts_with("http://127.0.0.1:18420/media/local-"));
+    let mapped_path = local_media
+        .lock()
+        .expect("lock media")
+        .values()
+        .next()
+        .cloned()
+        .expect("mapped playable path");
+    assert_eq!(mapped_path, playable);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

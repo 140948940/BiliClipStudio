@@ -158,16 +158,20 @@ export function useHlsLivePlayer(
         video.currentTime = 0;
         const hls = new Hls({
           lowLatencyMode: false,
-          backBufferLength: Number.POSITIVE_INFINITY,
+          // 本地 EVENT 播放列表全量落盘于本机 SSD，将 MSE 内存回看上限控在 90s 防止长时录播触发 Chromium QuotaExceededError，
+          // 用户依然可随时拖拽至 00:00:00 ~ 最新任意时刻（毫秒级从本地 127.0.0.1 重新加载分片）
+          backBufferLength: 90,
           maxBufferLength: 60,
           maxBufferHole: 1.0,
           liveSyncDurationCount: 2,
           // 允许用户在时移直播流中自由暂停或回拖任意历史位置，绝不因新分片到达被强制拉回最新进度
           liveMaxLatencyDurationCount: Number.POSITIVE_INFINITY,
-          manifestLoadingMaxRetry: 30,
+          manifestLoadingMaxRetry: 999,
           manifestLoadingRetryDelay: 1000,
-          levelLoadingMaxRetry: 30,
+          levelLoadingMaxRetry: 999,
           levelLoadingRetryDelay: 1000,
+          fragLoadingMaxRetry: 20,
+          fragLoadingRetryDelay: 1000,
         });
         hlsInstanceRef.current = hls;
         hls.on(Hls.Events.MANIFEST_PARSED, () => {

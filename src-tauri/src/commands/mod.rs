@@ -3,30 +3,35 @@ use crate::core::bili_auth::{
     clear_persisted_bili_auth, generate_bili_qr as core_generate_bili_qr, load_persisted_bili_auth,
     logged_out_status, persist_bili_auth, poll_bili_qr as core_poll_bili_qr, verify_bili_cookie,
 };
+use crate::core::danmaku::DanmakuRecorder;
 use crate::core::ffmpeg::{
     detect_hardware_encoder as core_detect_encoder, resolve_ffmpeg_binary, run_burn_in_export,
     run_lossless_clip,
 };
 use crate::core::live_recorder::{
+    build_recording_file_prefix, build_recording_segment_filename, build_room_recording_dir,
     fetch_bilibili_room_info_with_cookie, prepare_fresh_hls_session,
-    record_flv_stream_to_disk_with_ready, sanitize_filename_segment,
+    record_flv_stream_to_disk_with_options, LiveRecordOptions,
 };
 use crate::core::local_server::{
-    default_system_font_dirs, register_local_media_path, scan_system_fonts,
+    default_system_font_dirs, ensure_browser_playable_mp4, register_local_media_with_playable,
+    scan_system_fonts,
 };
 use crate::core::model_downloader::{
     delete_model_asset as core_delete_model_asset, download_model_asset as core_download_model_asset,
     inspect_model_assets, ModelDownloadRuntime,
 };
 use crate::core::task_manager::TaskManager;
-use crate::core::workspace_store::{load_workspace_state, save_workspace_state};
+use crate::core::workspace_store::{
+    find_legacy_work_root, load_workspace_state, save_workspace_state,
+};
 use crate::models::schema::{
     AiModelAssetStatus, AiTranscribeRequest, AiTranscribeResult, AiWorkerHealth, BiliAuthStatus,
     BiliQrCodeSession, BiliQrPollResult, BurnInExportRequest, BurnInExportResult, ClipAsset,
     DownloadModelRequest, EnrollSpeakerRequest, EnrolledSpeaker, HardwareEncoder,
-    ImportModelPackRequest, IpcErrorPayload, LiveRoomCard, LiveRoomStatus, RegisteredLocalMedia,
-    StartRecordingRequest, SystemFontItem, TaskProgressEvent, TimeshiftClipRequest,
-    TimeshiftClipResult, VoiceprintModelPack,
+    ImportModelPackRequest, IpcErrorPayload, LiveEventsSnapshot, LiveRoomCard, LiveRoomStatus,
+    RegisteredLocalMedia, StartRecordingRequest, SystemFontItem, TaskProgressEvent,
+    TimeshiftClipRequest, TimeshiftClipResult, VoiceprintModelPack,
 };
 use reqwest::Client;
 use std::collections::HashMap;
@@ -47,6 +52,7 @@ pub struct StudioAppState {
     pub font_dirs: Vec<PathBuf>,
     pub task_manager: TaskManager,
     pub rooms: Mutex<HashMap<u64, Arc<Mutex<LiveRoomCard>>>>,
+    pub room_events: Mutex<HashMap<u64, Arc<Mutex<DanmakuRecorder>>>>,
     pub clips: Mutex<Vec<ClipAsset>>,
     pub local_media: Arc<Mutex<HashMap<String, PathBuf>>>,
     pub bili_cookie: Arc<Mutex<Option<String>>>,
@@ -87,6 +93,7 @@ impl StudioAppState {
             font_dirs: default_system_font_dirs(),
             task_manager: TaskManager::new(),
             rooms: Mutex::new(HashMap::new()),
+            room_events: Mutex::new(HashMap::new()),
             clips: Mutex::new(Vec::new()),
             local_media: Arc::new(Mutex::new(HashMap::new())),
             bili_cookie: Arc::new(Mutex::new(cookie)),
@@ -118,12 +125,15 @@ impl StudioAppState {
 
     /// 将当前直播间与切片快照原子落盘至 `workspace_state.json`。
     pub fn persist_workspace(&self) {
-        let mut rooms_vec = Vec::new();
-        if let Ok(guard) = self.rooms.lock() {
-            for arc in guard.values() {
-                if let Ok(card) = arc.lock() {
-                    rooms_vec.push(card.clone());
-                }
+        let room_arcs: Vec<Arc<Mutex<LiveRoomCard>>> = self
+            .rooms
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        let mut rooms_vec = Vec::with_capacity(room_arcs.len());
+        for arc in room_arcs {
+            if let Ok(card) = arc.lock() {
+                rooms_vec.push(card.clone());
             }
         }
         rooms_vec.sort_by_key(|r| r.room_id);
@@ -164,12 +174,15 @@ pub async fn detect_hardware_encoder() -> Result<HardwareEncoder, IpcErrorPayloa
 pub async fn list_live_rooms(
     state: State<'_, StudioAppState>,
 ) -> Result<Vec<LiveRoomCard>, IpcErrorPayload> {
-    let guard = state
-        .rooms
-        .lock()
-        .map_err(|e| IpcErrorPayload::new("STATE_LOCK_ERROR", "读取直播间列表失败", Some(e.to_string())))?;
-    let mut cards = Vec::with_capacity(guard.len());
-    for room_arc in guard.values() {
+    let room_arcs: Vec<Arc<Mutex<LiveRoomCard>>> = {
+        let guard = state
+            .rooms
+            .lock()
+            .map_err(|e| IpcErrorPayload::new("STATE_LOCK_ERROR", "读取直播间列表失败", Some(e.to_string())))?;
+        guard.values().cloned().collect()
+    };
+    let mut cards = Vec::with_capacity(room_arcs.len());
+    for room_arc in room_arcs {
         if let Ok(card) = room_arc.lock() {
             cards.push(card.clone());
         }
@@ -189,8 +202,8 @@ pub async fn subscribe_live_room(
             .await;
     let card = match resolved {
         Ok(info) => {
-            let anchor_dir =
-                sanitize_filename_segment(&info.anchor_name, &format!("room_{}", info.real_room_id));
+            let room_dir =
+                build_room_recording_dir(&state.recordings_root, &info.anchor_name, info.real_room_id);
             LiveRoomCard {
                 room_id: info.real_room_id,
                 anchor_name: info.anchor_name,
@@ -206,13 +219,7 @@ pub async fn subscribe_live_room(
                 segment_count: 0,
                 timeshift_hls_url: None,
                 recording_task_id: None,
-                save_dir: Some(
-                    state
-                        .recordings_root
-                        .join(anchor_dir)
-                        .to_string_lossy()
-                        .to_string(),
-                ),
+                save_dir: Some(room_dir.to_string_lossy().to_string()),
                 flv_path: None,
                 danmaku_density: Vec::new(),
             }
@@ -252,17 +259,48 @@ pub async fn remove_live_room(
     state: State<'_, StudioAppState>,
     room_id: u64,
 ) -> Result<(), IpcErrorPayload> {
-    if let Ok(mut guard) = state.rooms.lock() {
-        if let Some(room_arc) = guard.remove(&room_id) {
-            if let Ok(mut card) = room_arc.lock() {
-                if let Some(tid) = card.recording_task_id.take() {
-                    state.task_manager.cancel(&tid);
-                }
+    let removed_arc = state.rooms.lock().ok().and_then(|mut g| g.remove(&room_id));
+    if let Some(room_arc) = removed_arc {
+        if let Ok(mut card) = room_arc.lock() {
+            if let Some(tid) = card.recording_task_id.take() {
+                state.task_manager.cancel(&tid);
             }
         }
     }
+    if let Ok(mut ev_guard) = state.room_events.lock() {
+        ev_guard.remove(&room_id);
+    }
     state.persist_workspace();
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_room_live_events(
+    state: State<'_, StudioAppState>,
+    room_id: u64,
+) -> Result<LiveEventsSnapshot, IpcErrorPayload> {
+    let recorder = state
+        .room_events
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&room_id).cloned());
+    if let Some(rec) = recorder {
+        if let Ok(dm) = rec.lock() {
+            return Ok(dm.snapshot());
+        }
+    }
+    Ok(LiveEventsSnapshot {
+        room_id,
+        danmaku_xml_path: None,
+        events_json_path: None,
+        danmaku_count: 0,
+        super_chat_count: 0,
+        gift_count: 0,
+        guard_count: 0,
+        recent_danmaku: Vec::new(),
+        super_chats: Vec::new(),
+        guards: Vec::new(),
+    })
 }
 
 #[tauri::command]
@@ -271,6 +309,40 @@ pub async fn list_clips(
 ) -> Result<Vec<ClipAsset>, IpcErrorPayload> {
     let list = state.clips.lock().map(|g| g.clone()).unwrap_or_default();
     Ok(list)
+}
+
+#[tauri::command]
+pub async fn remove_clip(
+    state: State<'_, StudioAppState>,
+    clip_id: String,
+) -> Result<(), IpcErrorPayload> {
+    let removed = if let Ok(mut guard) = state.clips.lock() {
+        let pos = guard.iter().position(|c| c.clip_id == clip_id);
+        pos.map(|idx| guard.remove(idx))
+    } else {
+        None
+    };
+
+    if let Some(clip) = removed {
+        let clip_path = PathBuf::from(&clip.video_path);
+        // 仅删除应用自身切片目录（含旧安装目录迁移 clips/）内的切片文件，绝不误删用户导入的外部原视频
+        let in_current_clips = clip_path.starts_with(&state.clips_root);
+        let in_legacy_clips = state
+            .workspace_state_file
+            .parent()
+            .and_then(find_legacy_work_root)
+            .map(|r| clip_path.starts_with(r.join("clips")))
+            .unwrap_or(false);
+        if (in_current_clips || in_legacy_clips) && clip_path.is_file() {
+            let _ = std::fs::remove_file(&clip_path);
+        }
+        if let Ok(mut media_guard) = state.local_media.lock() {
+            media_guard.retain(|_, p| p != &clip_path);
+        }
+    }
+
+    state.persist_workspace();
+    Ok(())
 }
 
 #[tauri::command]
@@ -295,13 +367,12 @@ pub async fn start_recording(
         IpcErrorPayload::new("ROOM_OFFLINE", "目标直播间当前未开播或暂无可用直播流", None)
     })?;
 
-    // 若该房间已有进行中的旧录制任务，先优雅取消再开启全新会话
-    if let Ok(guard) = state.rooms.lock() {
-        if let Some(prev_arc) = guard.get(&info.real_room_id) {
-            if let Ok(mut prev_card) = prev_arc.lock() {
-                if let Some(prev_tid) = prev_card.recording_task_id.take() {
-                    state.task_manager.cancel(&prev_tid);
-                }
+    // 若该房间已有进行中的旧录制任务，先优雅取消再开启全新会话（避免嵌套锁）
+    let prev_arc = state.rooms.lock().ok().and_then(|g| g.get(&info.real_room_id).cloned());
+    if let Some(prev_arc) = prev_arc {
+        if let Ok(mut prev_card) = prev_arc.lock() {
+            if let Some(prev_tid) = prev_card.recording_task_id.take() {
+                state.task_manager.cancel(&prev_tid);
             }
         }
     }
@@ -312,15 +383,16 @@ pub async fn start_recording(
     let (session_id, hls_room_dir) = prepare_fresh_hls_session(&state.hls_root, info.real_room_id);
     let hls_url = format!("{server_url}/hls/{}/{session_id}/index.m3u8", info.real_room_id);
 
-    let anchor_dir =
-        sanitize_filename_segment(&info.anchor_name, &format!("room_{}", info.real_room_id));
-    let output_dir = req
+    let base_root = req
         .output_dir
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| state.recordings_root.join(&anchor_dir));
+        .unwrap_or_else(|| state.recordings_root.clone());
+    let output_dir = build_room_recording_dir(&base_root, &info.anchor_name, info.real_room_id);
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let expected_flv = output_dir.join(format!("{anchor_dir}_{stamp}_part001.flv"));
+    let file_prefix =
+        build_recording_file_prefix(&info.title, &info.anchor_name, info.real_room_id, &stamp);
+    let expected_flv = output_dir.join(build_recording_segment_filename(&file_prefix, 1));
 
     let card = LiveRoomCard {
         room_id: info.real_room_id,
@@ -342,12 +414,18 @@ pub async fn start_recording(
     if let Ok(mut guard) = state.rooms.lock() {
         guard.insert(info.real_room_id, room_arc.clone());
     }
+    let danmaku_recorder = Arc::new(Mutex::new(DanmakuRecorder::new(info.real_room_id)));
+    if let Ok(mut ev_guard) = state.room_events.lock() {
+        ev_guard.insert(info.real_room_id, danmaku_recorder.clone());
+    }
     state.persist_workspace();
 
     let client = state.http_client.clone();
     let manager = state.task_manager.clone();
     let app_clone = app.clone();
     let task_id_clone = task_id.clone();
+    let record_cookie = cookie.clone();
+    let record_qn = req.qn;
 
     emit_progress(
         &app,
@@ -381,7 +459,7 @@ pub async fn start_recording(
     });
 
     tokio::spawn(async move {
-        let res = record_flv_stream_to_disk_with_ready(
+        let res = record_flv_stream_to_disk_with_options(
             client,
             stream_url,
             info.real_room_id,
@@ -389,7 +467,13 @@ pub async fn start_recording(
             Some(hls_room_dir),
             room_arc.clone(),
             token,
-            Some(ready_tx),
+            LiveRecordOptions {
+                cookie: record_cookie,
+                preferred_qn: record_qn,
+                danmaku_recorder: Some(danmaku_recorder),
+                on_ready: Some(ready_tx),
+                auto_reconnect: true,
+            },
         )
         .await;
         manager.complete(&task_id_clone);
@@ -724,12 +808,30 @@ pub async fn register_local_video(
     video_path: String,
 ) -> Result<RegisteredLocalMedia, IpcErrorPayload> {
     let base_url = state.current_server_url();
-    let reg = register_local_media_path(&state.local_media, &base_url, &video_path).map_err(|e| {
+    let trimmed = video_path.trim().trim_matches('"').trim_matches('\'');
+    let orig_path = PathBuf::from(trimmed);
+    let cache_dir = state
+        .clips_root
+        .parent()
+        .unwrap_or(&state.clips_root)
+        .join("preview_cache");
+    let playable_path = ensure_browser_playable_mp4(&orig_path, &cache_dir).await;
+    let reg = register_local_media_with_playable(
+        &state.local_media,
+        &base_url,
+        &orig_path,
+        &playable_path,
+    )
+    .map_err(|e| {
         IpcErrorPayload::new("LOCAL_MEDIA_NOT_FOUND", "导入本地视频失败", Some(e.to_string()))
     })?;
     if let Ok(mut guard) = state.clips.lock() {
-        let already = guard.iter().any(|c| c.video_path.eq_ignore_ascii_case(&reg.video_path));
-        if !already {
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|c| c.video_path.eq_ignore_ascii_case(&reg.video_path))
+        {
+            existing.stream_url = reg.stream_url.clone();
+        } else {
             guard.insert(
                 0,
                 ClipAsset {

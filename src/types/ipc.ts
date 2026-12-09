@@ -220,6 +220,86 @@ export interface DownloadModelRequest {
   mirror?: string;
 }
 
+/** 单条实时弹幕记录（含录制相对偏移，支持点击跳转回看）。 */
+export interface LiveDanmakuEntry {
+  /** 距离录制起点的秒数偏移。 */
+  offsetSec: number;
+  /** 发送 Unix 秒级时间戳。 */
+  timestamp: number;
+  /** 发送者 UID。 */
+  uid: number;
+  /** 发送者昵称。 */
+  userName: string;
+  /** RGB 整数色值（如 16777215 白色）。 */
+  color: number;
+  /** 弹幕正文。 */
+  text: string;
+}
+
+/** 单条醒目留言 (SuperChat / SC) 记录。 */
+export interface LiveSuperChatEntry {
+  /** 距离录制起点的秒数偏移。 */
+  offsetSec: number;
+  /** 发送 Unix 秒级时间戳。 */
+  timestamp: number;
+  /** 发送者 UID。 */
+  uid: number;
+  /** 发送者昵称。 */
+  userName: string;
+  /** 金额（人民币元）。 */
+  priceCny: number;
+  /** 展示持续时长（秒）。 */
+  durationSec: number;
+  /** SC 卡片背景色 Hex。 */
+  backgroundColor: string;
+  /** SC 留言正文。 */
+  message: string;
+}
+
+/** 单条大航海（舰长 / 提督 / 总督）记录。 */
+export interface LiveGuardEntry {
+  /** 距离录制起点的秒数偏移。 */
+  offsetSec: number;
+  /** 发送 Unix 秒级时间戳。 */
+  timestamp: number;
+  /** 发送者 UID。 */
+  uid: number;
+  /** 发送者昵称。 */
+  userName: string;
+  /** 大航海等级（1=总督、2=提督、3=舰长）。 */
+  guardLevel: number;
+  /** 等级中文名称。 */
+  guardName: string;
+  /** 开通月数/数量。 */
+  count: number;
+  /** 总价值（人民币元）。 */
+  priceCny: number;
+}
+
+/** 直播间实时弹幕、SC、礼物与落盘路径快照。 */
+export interface LiveEventsSnapshot {
+  /** 直播间真实房间号。 */
+  roomId: number;
+  /** BililiveRecorder 兼容弹幕/SC/礼物 XML 落盘路径。 */
+  danmakuXmlPath: string | null;
+  /** 结构化弹幕与 SC JSON 落盘路径。 */
+  eventsJsonPath: string | null;
+  /** 累计弹幕总数。 */
+  danmakuCount: number;
+  /** 累计醒目留言 (SC) 总数。 */
+  superChatCount: number;
+  /** 累计付费礼物总数。 */
+  giftCount: number;
+  /** 累计大航海（上舰）总数。 */
+  guardCount: number;
+  /** 最近 150 条弹幕记录。 */
+  recentDanmaku: LiveDanmakuEntry[];
+  /** 本场全部醒目留言 (SC) 记录。 */
+  superChats: LiveSuperChatEntry[];
+  /** 本场全部大航海记录。 */
+  guards: LiveGuardEntry[];
+}
+
 /** 前端唯一允许的 IPC/API 门面接口，供运行时与集成测试 Stub 共享。 */
 export interface TauriApiClient {
   /** 获取本地 axum 服务基础地址（例如 `http://127.0.0.1:18420`）。 */
@@ -232,8 +312,12 @@ export interface TauriApiClient {
   subscribeLiveRoom: (roomId: number) => Promise<LiveRoomCard>;
   /** 删除已订阅的直播间（若正在录制将自动停止并同步持久化）。 */
   removeLiveRoom: (roomId: number) => Promise<void>;
+  /** 查询指定直播间当前实时弹幕、SC、上舰记录及 XML/JSON 落盘路径。 */
+  getRoomLiveEvents: (roomId: number) => Promise<LiveEventsSnapshot>;
   /** 查询已持久化及本地目录自动发现的切片素材列表。 */
   listClips: () => Promise<ClipAsset[]>;
+  /** 删除指定切片记录（位于应用切片目录内的 MP4 会同步清理，导入的外部本地原视频仅移除列表项）。 */
+  removeClip: (clipId: string) => Promise<void>;
   /** 开始录制指定直播间并开启 2s fMP4/HLS 时移缓存。 */
   startRecording: (req: StartRecordingRequest) => Promise<LiveRoomCard>;
   /** 停止指定直播间录制并优雅刷盘分段。 */
@@ -246,6 +330,8 @@ export interface TauriApiClient {
   pickLocalVideoFile: () => Promise<string | null>;
   /** 打开原生文件选择对话框挑选干声音频/视频或 `.zip` 模型包。 */
   pickLocalFile: (title: string, extensions: string[]) => Promise<string | null>;
+  /** 打开原生文件夹选择对话框挑选自定义录制或输出目录。 */
+  pickDirectory: (title?: string) => Promise<string | null>;
   /** 列出应用内可下载的 AI 语音识别与声纹模型资产状态。 */
   listAiModelAssets: () => Promise<AiModelAssetStatus[]>;
   /** 触发后台异步下载指定 AI 或声纹模型（支持国内加速镜像）。 */

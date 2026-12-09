@@ -57,6 +57,7 @@ export interface WorkspaceStoreState {
   setActiveRoom: (roomId: number | null) => void;
   setClips: (clips: ClipAsset[]) => void;
   addClip: (clip: ClipAsset) => void;
+  removeClip: (clipId: string) => void;
   setActiveClip: (clipId: string | null) => void;
   markClipSubtitled: (clipId: string) => void;
   setVoiceprintModels: (models: VoiceprintModelPack[]) => void;
@@ -161,6 +162,14 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set) => ({
         clips: [clip, ...deduped],
         activeClipId: clip.clipId,
       };
+    }),
+
+  removeClip: (clipId) =>
+    set((state) => {
+      const next = state.clips.filter((c) => c.clipId !== clipId);
+      const nextActive =
+        state.activeClipId === clipId ? (next[0]?.clipId ?? null) : state.activeClipId;
+      return { clips: next, activeClipId: nextActive };
     }),
 
   setActiveClip: (activeClipId) => set({ activeClipId }),

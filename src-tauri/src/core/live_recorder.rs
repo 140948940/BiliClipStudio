@@ -1,19 +1,44 @@
-use crate::core::danmaku::{stream_bilibili_danmaku_ws, DanmakuRecorder};
+use crate::core::danmaku::{stream_bilibili_danmaku_ws_with_cookie, DanmakuRecorder};
 use crate::core::ffmpeg::{configure_no_window, resolve_ffmpeg_binary};
-use crate::core::flv_repair::{FlvRepairOutput, FlvTimestampRepairer};
+use crate::core::flv_repair::{
+    extract_flv_tag_timestamp_ms, rebase_flv_chunk_for_continuous_pipe, FlvRepairOutput,
+    FlvTimestampRepairer,
+};
 use crate::models::schema::{LiveRoomCard, LiveRoomStatus};
 use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::Deserialize;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
+
+const BILI_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const HLS_PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const DANMAKU_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
+const FLV_FILE_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// 直播录制增强配置（支持登录 Cookie、目标画质、共享弹幕/SC 录制器、就绪通知与自动重连）。
+#[derive(Default)]
+pub struct LiveRecordOptions {
+    /// 可选 B 站登录 Cookie（用于拉取原画流及带身份的弹幕/SC 令牌）。
+    pub cookie: Option<String>,
+    /// 目标录制画质 `qn`（10000=原画 / 20000=4K / 400=蓝光 等）。
+    pub preferred_qn: Option<u32>,
+    /// 外部共享的弹幕/SC 录制器（便于后端实时向前端返回弹幕与 SC 快照）。
+    pub danmaku_recorder: Option<Arc<Mutex<DanmakuRecorder>>>,
+    /// 收到首个有效媒体字节时的就绪通知通道。
+    pub on_ready: Option<tokio::sync::oneshot::Sender<()>>,
+    /// 是否在 CDN 断流/超时后自动重新获取流地址并无缝分段续录（默认开启，参考 BililiveRecorder）。
+    pub auto_reconnect: bool,
+}
 
 /// B 站直播间开播状态与真实流解析结果。
 #[derive(Debug, Clone)]
@@ -119,6 +144,33 @@ pub fn sanitize_filename_segment(raw: &str, fallback: &str) -> String {
     }
 }
 
+/// 按统一公共录播目录规范构造房间子目录：`{base_root}/{主播名称}-{room_id}`。
+pub fn build_room_recording_dir(base_root: &Path, anchor_name: &str, room_id: u64) -> PathBuf {
+    let anchor_slug = sanitize_filename_segment(anchor_name, &format!("room_{room_id}"));
+    base_root.join(format!("{anchor_slug}-{room_id}"))
+}
+
+/// 按统一命名规范构造录播文件前缀：`{直播标题}_{时间}`（标题为空时回退主播名）。
+pub fn build_recording_file_prefix(
+    title: &str,
+    anchor_name: &str,
+    room_id: u64,
+    stamp: &str,
+) -> String {
+    let fallback = sanitize_filename_segment(anchor_name, &format!("room_{room_id}"));
+    let title_slug = sanitize_filename_segment(title, &fallback);
+    format!("{title_slug}_{stamp}")
+}
+
+/// 按分段序号生成录播 FLV 文件名：首段为 `{prefix}.flv`，断流重连/切参后续分段为 `{prefix}_partNNN.flv`。
+pub fn build_recording_segment_filename(file_prefix: &str, segment_index: u32) -> String {
+    if segment_index <= 1 {
+        format!("{file_prefix}.flv")
+    } else {
+        format!("{file_prefix}_part{segment_index:03}.flv")
+    }
+}
+
 /// 轮询 B 站开放直播接口获取房间开播状态、主播昵称与真实 H.264 FLV 流地址（不携带登录态，默认原画）。
 pub async fn fetch_bilibili_room_info(client: &Client, room_id: u64) -> Result<ResolvedBiliRoom> {
     fetch_bilibili_room_info_with_cookie(client, room_id, None, None).await
@@ -131,7 +183,18 @@ pub async fn fetch_bilibili_room_info_with_cookie(
     cookie: Option<&str>,
     preferred_qn: Option<u32>,
 ) -> Result<ResolvedBiliRoom> {
-    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    fetch_bilibili_room_info_with_host(client, room_id, cookie, preferred_qn, 0).await
+}
+
+/// 轮询 B 站直播接口，支持按 `host_index` 轮换 B 站 CDN 节点（参考 BililiveRecorder 断流切节点策略）。
+pub async fn fetch_bilibili_room_info_with_host(
+    client: &Client,
+    room_id: u64,
+    cookie: Option<&str>,
+    preferred_qn: Option<u32>,
+    host_index: usize,
+) -> Result<ResolvedBiliRoom> {
+    let ua = BILI_BROWSER_UA;
     let info_url = format!("https://api.live.bilibili.com/room/v1/Room/get_info?room_id={room_id}");
     let mut info_req = client
         .get(&info_url)
@@ -185,7 +248,7 @@ pub async fn fetch_bilibili_room_info_with_cookie(
         }
         if let Ok(play_resp) = play_req.send().await {
             if let Ok(parsed) = play_resp.json::<PlayInfoResp>().await {
-                flv_url = extract_preferred_flv_url(parsed);
+                flv_url = extract_preferred_flv_url(parsed, host_index);
             }
         }
     }
@@ -203,16 +266,24 @@ pub async fn fetch_bilibili_room_info_with_cookie(
 /// 优先选择 `flv + avc` (H.264) 直播流；若房间仅提供 `http_hls`（如 `fmp4`/`ts`，典型房间 #22637261），
 /// 自动无缝回退至 `fmp4/ts + avc` (H.264) 或其他可用清晰度流，避免已开播房间误报无流。
 pub fn extract_preferred_stream_url_from_json(raw_json: &str) -> Option<String> {
-    let parsed = serde_json::from_str::<PlayInfoResp>(raw_json).ok()?;
-    extract_preferred_flv_url(parsed)
+    extract_preferred_stream_url_with_host_index(raw_json, 0)
 }
 
-fn extract_preferred_flv_url(parsed: PlayInfoResp) -> Option<String> {
+/// 从 `getRoomPlayInfo` JSON 中按优先级和 `host_index` 轮换提取 CDN 直播流地址（断线重连时自动切换备用节点）。
+pub fn extract_preferred_stream_url_with_host_index(
+    raw_json: &str,
+    host_index: usize,
+) -> Option<String> {
+    let parsed = serde_json::from_str::<PlayInfoResp>(raw_json).ok()?;
+    extract_preferred_flv_url(parsed, host_index)
+}
+
+fn extract_preferred_flv_url(parsed: PlayInfoResp, host_index: usize) -> Option<String> {
     let streams = parsed.data?.playurl_info?.playurl?.stream;
-    let mut flv_avc: Option<String> = None;
-    let mut hls_avc: Option<String> = None;
-    let mut flv_any: Option<String> = None;
-    let mut hls_any: Option<String> = None;
+    let mut flv_avc: Vec<String> = Vec::new();
+    let mut hls_avc: Vec<String> = Vec::new();
+    let mut flv_any: Vec<String> = Vec::new();
+    let mut hls_any: Vec<String> = Vec::new();
 
     for s in streams {
         for fmt in s.format {
@@ -223,55 +294,77 @@ fn extract_preferred_flv_url(parsed: PlayInfoResp) -> Option<String> {
                 continue;
             }
             for codec in fmt.codec {
-                let Some(host_info) = codec.url_info.first() else {
-                    continue;
-                };
-                let url = format!("{}{}{}", host_info.host, codec.base_url, host_info.extra);
                 let is_avc = codec.codec_name.eq_ignore_ascii_case("avc");
-                if is_flv {
-                    if is_avc && flv_avc.is_none() {
-                        flv_avc = Some(url.clone());
-                    }
-                    if flv_any.is_none() {
-                        flv_any = Some(url);
-                    }
-                } else {
-                    if is_avc && hls_avc.is_none() {
-                        hls_avc = Some(url.clone());
-                    }
-                    if hls_any.is_none() {
-                        hls_any = Some(url);
+                for host_info in codec.url_info {
+                    let url = format!("{}{}{}", host_info.host, codec.base_url, host_info.extra);
+                    if is_flv {
+                        if is_avc {
+                            flv_avc.push(url.clone());
+                        }
+                        flv_any.push(url);
+                    } else {
+                        if is_avc {
+                            hls_avc.push(url.clone());
+                        }
+                        hls_any.push(url);
                     }
                 }
             }
         }
     }
 
-    flv_avc.or(hls_avc).or(flv_any).or(hls_any)
+    let pick = |list: Vec<String>| -> Option<String> {
+        if list.is_empty() {
+            None
+        } else {
+            Some(list[host_index % list.len()].clone())
+        }
+    };
+
+    pick(flv_avc)
+        .or_else(|| pick(hls_avc))
+        .or_else(|| pick(flv_any))
+        .or_else(|| pick(hls_any))
 }
 
 fn is_hls_stream_url(url: &str) -> bool {
     url.to_ascii_lowercase().contains(".m3u8")
 }
 
+fn is_local_test_stream_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1") || lower.starts_with("http://localhost")
+}
+
 /// 当 B 站房间仅提供 `http_hls` (`fmp4`/`ts` `.m3u8`) 时，使用隐藏窗口的 FFmpeg 无损拉取并转封装为标准 FLV 管道流，
 /// 复用统一的时间戳单调修复、分段落盘与本地 2s HLS 时移缓冲管线。
 fn spawn_hls_to_flv_puller(
     m3u8_url: &str,
+    cookie: Option<&str>,
 ) -> Result<(tokio::process::Child, tokio::process::ChildStdout)> {
     let ffmpeg = resolve_ffmpeg_binary();
     let mut cmd = Command::new(ffmpeg);
     configure_no_window(&mut cmd);
     cmd.kill_on_drop(true);
+    let mut headers = String::from("Referer: https://live.bilibili.com/\r\nOrigin: https://live.bilibili.com\r\n");
+    if let Some(ck) = cookie.filter(|c| !c.trim().is_empty()) {
+        headers.push_str(&format!("Cookie: {ck}\r\n"));
+    }
     let mut child = cmd
         .args([
             "-hide_banner",
             "-loglevel",
             "error",
             "-user_agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            BILI_BROWSER_UA,
             "-headers",
-            "Referer: https://live.bilibili.com/\r\n",
+            &headers,
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "5",
             "-rw_timeout",
             "15000000",
             "-i",
@@ -403,7 +496,8 @@ pub async fn record_flv_stream_to_disk(
     room_state: Arc<Mutex<LiveRoomCard>>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    record_flv_stream_to_disk_with_ready(
+    let auto_reconnect = !is_local_test_stream_url(&stream_url);
+    record_flv_stream_to_disk_with_options(
         client,
         stream_url,
         room_id,
@@ -411,7 +505,10 @@ pub async fn record_flv_stream_to_disk(
         hls_room_dir,
         room_state,
         cancel,
-        None,
+        LiveRecordOptions {
+            auto_reconnect,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -426,155 +523,440 @@ pub async fn record_flv_stream_to_disk_with_ready(
     hls_room_dir: Option<PathBuf>,
     room_state: Arc<Mutex<LiveRoomCard>>,
     cancel: CancellationToken,
-    mut on_ready: Option<tokio::sync::oneshot::Sender<()>>,
+    on_ready: Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<()> {
+    let auto_reconnect = !is_local_test_stream_url(&stream_url);
+    record_flv_stream_to_disk_with_options(
+        client,
+        stream_url,
+        room_id,
+        output_dir,
+        hls_room_dir,
+        room_state,
+        cancel,
+        LiveRecordOptions {
+            on_ready,
+            auto_reconnect,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// 构造专用于长连接流媒体下载的 HTTP 客户端（仅设连接超时与 TCP Keep-Alive，不设全局请求超时以免 ~300MB 强制中断）。
+fn build_streaming_http_client() -> Client {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+/// 构造专用于 B 站 JSON 接口与弹幕令牌查询的短超时 HTTP 客户端（杜绝重连查询永久挂死）。
+fn build_api_http_client() -> Client {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+/// 完全无锁地刷写弹幕 XML 与 SC JSON，并单独更新房间弹幕密度曲线（杜绝 AB-BA 互斥锁死锁）。
+fn flush_danmaku_lock_free(
+    danmaku: &Arc<Mutex<DanmakuRecorder>>,
+    room_state: &Arc<Mutex<LiveRoomCard>>,
+    xml_path: &Path,
+    json_path: &Path,
+) {
+    let bundle = {
+        let Ok(dm) = danmaku.lock() else {
+            return;
+        };
+        dm.prepare_flush_bundle().ok()
+    };
+    let Some((xml_str, json_str, curve)) = bundle else {
+        return;
+    };
+    let _ = DanmakuRecorder::write_serialized_to_disk(xml_path, json_path, &xml_str, &json_str);
+    if let Ok(mut card) = room_state.lock() {
+        card.danmaku_density = curve;
+    }
+}
+
+/// 参考 BililiveRecorder 架构的高可用直播录制管线：
+/// - 独立流式客户端 + 15 秒单包卡死看门狗，杜绝 B 站 CDN 限流/约 300MB 断开后录制永久停止；
+/// - 严格无嵌套锁 + 无锁磁盘刷盘，杜绝长时录播与多房间高并发弹幕场景下的任何死锁；
+/// - 断流/令牌过期时安全关闭当前 `partNNN.flv`、自动轮换 CDN Host 重新获取流地址并无缝开启下一分段；
+/// - 对本地 2s HLS 时移转封装管道自动平移时间戳续写并设 5s 写入超时保护，保证前端回拖不断流；
+/// - 同步运行带 WBI 鉴权的弹幕/SC/礼物/大航海 WebSocket，每 10 秒无锁原子刷盘 `_danmaku.xml` + `_events.json`。
+#[allow(clippy::too_many_arguments)]
+pub async fn record_flv_stream_to_disk_with_options(
+    _api_client: Client,
+    initial_stream_url: String,
+    room_id: u64,
+    output_dir: PathBuf,
+    hls_room_dir: Option<PathBuf>,
+    room_state: Arc<Mutex<LiveRoomCard>>,
+    cancel: CancellationToken,
+    mut options: LiveRecordOptions,
 ) -> Result<()> {
     std::fs::create_dir_all(&output_dir)?;
-    let use_hls_puller = is_hls_stream_url(&stream_url);
-    let mut http_byte_stream = if use_hls_puller {
-        None
-    } else {
-        let response = client
-            .get(&stream_url)
-            .header("User-Agent", "Mozilla/5.0 BiliClipStudio/0.1")
-            .header("Referer", "https://live.bilibili.com/")
-            .send()
-            .await?;
-        Some(response.bytes_stream())
-    };
-    let mut hls_puller = if use_hls_puller {
-        Some(spawn_hls_to_flv_puller(&stream_url)?)
-    } else {
-        None
-    };
+    let api_client = build_api_http_client();
+    let stream_client = build_streaming_http_client();
+    let allow_reconnect = options.auto_reconnect && !is_local_test_stream_url(&initial_stream_url);
 
-    let mut repairer = FlvTimestampRepairer::default();
-    let danmaku = Arc::new(Mutex::new(DanmakuRecorder::new(room_id)));
-    let danmaku_ws = danmaku.clone();
-    let ws_cancel = cancel.clone();
-    tokio::spawn(async move {
-        let _ = stream_bilibili_danmaku_ws(room_id, danmaku_ws, ws_cancel).await;
-    });
-
-    let mut hls_muxer = hls_room_dir
-        .as_deref()
-        .and_then(spawn_hls_timeshift_muxer);
-
-    let anchor_slug = room_state
+    let (anchor_name, room_title) = room_state
         .lock()
         .ok()
-        .map(|c| sanitize_filename_segment(&c.anchor_name, &format!("room_{room_id}")))
-        .unwrap_or_else(|| format!("room_{room_id}"));
+        .map(|c| (c.anchor_name.clone(), c.title.clone()))
+        .unwrap_or_else(|| (format!("room_{room_id}"), String::new()));
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let file_prefix = format!("{anchor_slug}_{stamp}");
+    let file_prefix = build_recording_file_prefix(&room_title, &anchor_name, room_id, &stamp);
 
-    let first_seg_path = output_dir.join(format!("{file_prefix}_part001.flv"));
+    let first_seg_path = output_dir.join(build_recording_segment_filename(&file_prefix, 1));
+    let xml_path = output_dir.join(format!("{file_prefix}_danmaku.xml"));
+    let events_json_path = output_dir.join(format!("{file_prefix}_events.json"));
     if let Ok(mut card) = room_state.lock() {
         card.save_dir = Some(output_dir.to_string_lossy().to_string());
         card.flv_path = Some(first_seg_path.to_string_lossy().to_string());
     }
 
-    let mut current_file: Option<File> = None;
-    let started = std::time::Instant::now();
-    let mut total_bytes: u64 = 0;
+    let danmaku = options
+        .danmaku_recorder
+        .take()
+        .unwrap_or_else(|| Arc::new(Mutex::new(DanmakuRecorder::new(room_id))));
+    if let Ok(mut dm) = danmaku.lock() {
+        dm.set_output_paths(
+            xml_path.to_string_lossy().to_string(),
+            events_json_path.to_string_lossy().to_string(),
+        );
+    }
+    flush_danmaku_lock_free(&danmaku, &room_state, &xml_path, &events_json_path);
+
+    let ws_cancel = cancel.child_token();
+    if !is_local_test_stream_url(&initial_stream_url) {
+        let danmaku_ws = danmaku.clone();
+        let ws_client = api_client.clone();
+        let ws_cookie = options.cookie.clone();
+        let ws_tok = ws_cancel.clone();
+        tokio::spawn(async move {
+            let _ = stream_bilibili_danmaku_ws_with_cookie(
+                ws_client,
+                room_id,
+                ws_cookie,
+                danmaku_ws,
+                ws_tok,
+            )
+            .await;
+        });
+    }
+
+    // 每 10 秒在独立阻塞线程池中无锁刷盘弹幕 XML 与 SC/礼物/上舰 JSON，并刷新弹幕密度热力图
+    let flush_danmaku = danmaku.clone();
+    let flush_room_state = room_state.clone();
+    let flush_xml_path = xml_path.clone();
+    let flush_json_path = events_json_path.clone();
+    let flush_tok = ws_cancel.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(DANMAKU_FLUSH_INTERVAL);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = flush_tok.cancelled() => break,
+                _ = ticker.tick() => {
+                    let dm_clone = flush_danmaku.clone();
+                    let rs_clone = flush_room_state.clone();
+                    let xp = flush_xml_path.clone();
+                    let jp = flush_json_path.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        flush_danmaku_lock_free(&dm_clone, &rs_clone, &xp, &jp);
+                    })
+                    .await;
+                }
+            }
+        }
+    });
+
+    let mut hls_muxer = hls_room_dir
+        .as_deref()
+        .and_then(spawn_hls_timeshift_muxer);
+    let mut repairer = FlvTimestampRepairer::default();
+    let started = Instant::now();
+    let mut window_started = Instant::now();
+    let mut window_bytes: u64 = 0;
+    let mut current_bitrate_kbps: u32 = 0;
+    let mut last_file_flush = Instant::now();
+    let mut last_card_update = Instant::now() - Duration::from_secs(1);
     let mut pipe_buf = vec![0u8; 64 * 1024];
 
-    loop {
-        let next_chunk: Option<Vec<u8>> = if let Some(ref mut stream) = http_byte_stream {
-            tokio::select! {
-                _ = cancel.cancelled() => None,
-                maybe_chunk = stream.next() => match maybe_chunk {
-                    Some(Ok(bytes)) => Some(bytes.to_vec()),
-                    Some(Err(err)) => return Err(err.into()),
-                    None => None,
-                }
-            }
-        } else if let Some((_, ref mut stdout)) = hls_puller {
-            tokio::select! {
-                _ = cancel.cancelled() => None,
-                read_res = stdout.read(&mut pipe_buf) => match read_res {
-                    Ok(0) => None,
-                    Ok(n) => Some(pipe_buf[..n].to_vec()),
-                    Err(err) => return Err(err.into()),
-                }
+    let mut current_url = initial_stream_url;
+    let mut reconnect_attempt: usize = 0;
+    let mut consecutive_offline: u8 = 0;
+    let mut hls_ts_offset_ms: u32 = 0;
+    let mut hls_last_written_ts_ms: u32 = 0;
+    let mut hls_header_sent = false;
+
+    while !cancel.is_cancelled() {
+        let use_hls_puller = is_hls_stream_url(&current_url);
+        let mut http_byte_stream = None;
+        let mut hls_puller = None;
+        let mut open_error: Option<String> = None;
+
+        if use_hls_puller {
+            match spawn_hls_to_flv_puller(&current_url, options.cookie.as_deref()) {
+                Ok(puller) => hls_puller = Some(puller),
+                Err(err) => open_error = Some(err.to_string()),
             }
         } else {
-            None
-        };
-
-        let Some(chunk) = next_chunk else {
-            break;
-        };
-
-        if let Some(tx) = on_ready.take() {
-            let _ = tx.send(());
+            let mut req = stream_client
+                .get(&current_url)
+                .header("User-Agent", BILI_BROWSER_UA)
+                .header("Referer", "https://live.bilibili.com/")
+                .header("Origin", "https://live.bilibili.com");
+            if let Some(ck) = options.cookie.as_deref().filter(|c| !c.trim().is_empty()) {
+                req = req.header("Cookie", ck);
+            }
+            match tokio::time::timeout(CHUNK_READ_TIMEOUT, req.send()).await {
+                Ok(Ok(resp)) if resp.status().is_success() => {
+                    http_byte_stream = Some(resp.bytes_stream());
+                }
+                Ok(Ok(resp)) => {
+                    open_error = Some(format!("上游 CDN 返回状态码 {}", resp.status()));
+                }
+                Ok(Err(err)) => {
+                    open_error = Some(err.to_string());
+                }
+                Err(_) => {
+                    open_error = Some("连接上游直播流超时".to_string());
+                }
+            }
         }
-        total_bytes += chunk.len() as u64;
-        let events = repairer.push_bytes(&chunk)?;
-        for evt in events {
-            match evt {
-                FlvRepairOutput::SegmentBytes { segment_index, bytes } => {
-                    if current_file.is_none() {
-                        let seg_path = output_dir.join(format!("{file_prefix}_part{segment_index:03}.flv"));
-                        if let Ok(mut card) = room_state.lock() {
-                            card.flv_path = Some(seg_path.to_string_lossy().to_string());
+
+        let mut current_file: Option<BufWriter<File>> = None;
+        let mut session_bytes: u64 = 0;
+
+        if open_error.is_none() {
+            loop {
+                let next_chunk: Option<Vec<u8>> = if let Some(ref mut stream) = http_byte_stream {
+                    tokio::select! {
+                        _ = cancel.cancelled() => None,
+                        timed = tokio::time::timeout(CHUNK_READ_TIMEOUT, stream.next()) => match timed {
+                            Ok(Some(Ok(bytes))) if !bytes.is_empty() => Some(bytes.to_vec()),
+                            Ok(Some(Ok(_))) => continue,
+                            Ok(Some(Err(_))) | Ok(None) | Err(_) => None,
                         }
-                        current_file = Some(OpenOptions::new().create(true).write(true).truncate(true).open(seg_path)?);
                     }
+                } else if let Some((_, ref mut stdout)) = hls_puller {
+                    tokio::select! {
+                        _ = cancel.cancelled() => None,
+                        timed = tokio::time::timeout(CHUNK_READ_TIMEOUT, stdout.read(&mut pipe_buf)) => match timed {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => None,
+                            Ok(Ok(n)) => Some(pipe_buf[..n].to_vec()),
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let Some(chunk) = next_chunk else {
+                    break;
+                };
+
+                if let Some(tx) = options.on_ready.take() {
+                    let _ = tx.send(());
+                }
+                session_bytes += chunk.len() as u64;
+                window_bytes += chunk.len() as u64;
+
+                let events = match repairer.push_bytes(&chunk) {
+                    Ok(evts) => evts,
+                    Err(_) => break,
+                };
+
+                for evt in events {
+                    match evt {
+                        FlvRepairOutput::SegmentBytes {
+                            segment_index,
+                            bytes,
+                        } => {
+                            if current_file.is_none() {
+                                let seg_path = output_dir.join(
+                                    build_recording_segment_filename(&file_prefix, segment_index),
+                                );
+                                if let Ok(mut card) = room_state.lock() {
+                                    card.flv_path = Some(seg_path.to_string_lossy().to_string());
+                                }
+                                let f = OpenOptions::new()
+                                    .create(true)
+                                    .write(true)
+                                    .truncate(true)
+                                    .open(seg_path)?;
+                                current_file = Some(BufWriter::with_capacity(256 * 1024, f));
+                            }
+                            if let Some(file) = current_file.as_mut() {
+                                file.write_all(&bytes)?;
+                            }
+                            if let Some((_, stdin)) = hls_muxer.as_mut() {
+                                if let Some(rebased) = rebase_flv_chunk_for_continuous_pipe(
+                                    &bytes,
+                                    hls_ts_offset_ms,
+                                    hls_header_sent,
+                                ) {
+                                    if let Some(ts) = extract_flv_tag_timestamp_ms(&rebased) {
+                                        hls_last_written_ts_ms = hls_last_written_ts_ms.max(ts);
+                                    }
+                                    match tokio::time::timeout(
+                                        HLS_PIPE_WRITE_TIMEOUT,
+                                        stdin.write_all(&rebased),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(())) => {}
+                                        _ => {
+                                            if let Some((mut stuck_child, _)) = hls_muxer.take() {
+                                                let _ = stuck_child.kill().await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        FlvRepairOutput::NewSegmentStarted {
+                            segment_index,
+                            header_bytes,
+                        } => {
+                            if let Some(mut old) = current_file.take() {
+                                let _ = old.flush();
+                            }
+                            hls_ts_offset_ms = hls_last_written_ts_ms.saturating_add(33);
+                            hls_header_sent = true;
+                            let seg_path = output_dir.join(
+                                build_recording_segment_filename(&file_prefix, segment_index),
+                            );
+                            if let Ok(mut card) = room_state.lock() {
+                                card.flv_path = Some(seg_path.to_string_lossy().to_string());
+                            }
+                            let f = OpenOptions::new()
+                                .create(true)
+                                .write(true)
+                                .truncate(true)
+                                .open(seg_path)?;
+                            let mut next = BufWriter::with_capacity(256 * 1024, f);
+                            next.write_all(&header_bytes)?;
+                            current_file = Some(next);
+                        }
+                    }
+                }
+
+                // 每 2 秒刷一次 FLV 磁盘缓冲，使资源管理器与实时无损切片立即可见最新录制内容
+                if last_file_flush.elapsed() >= FLV_FILE_FLUSH_INTERVAL {
                     if let Some(file) = current_file.as_mut() {
-                        file.write_all(&bytes)?;
+                        let _ = file.flush();
                     }
-                    if let Some((_, stdin)) = hls_muxer.as_mut() {
-                        if stdin.write_all(&bytes).await.is_err() {
-                            hls_muxer = None;
-                        }
-                    }
+                    last_file_flush = Instant::now();
                 }
-                FlvRepairOutput::NewSegmentStarted { segment_index, header_bytes } => {
-                    if let Some(mut old) = current_file.take() {
-                        let _ = old.flush();
+
+                // 滑动窗口计算实时码率，并每 500ms 单独更新一次房间状态（严禁嵌套锁定 danmaku）
+                let win_ms = window_started.elapsed().as_millis() as u64;
+                if win_ms >= 2000 {
+                    current_bitrate_kbps = ((window_bytes * 8) / win_ms.max(1)) as u32;
+                    window_bytes = 0;
+                    window_started = Instant::now();
+                }
+
+                if last_card_update.elapsed() >= Duration::from_millis(500) {
+                    let elapsed = started.elapsed().as_secs().max(1);
+                    if current_bitrate_kbps == 0 && window_bytes > 0 {
+                        current_bitrate_kbps = ((window_bytes * 8)
+                            / window_started.elapsed().as_millis().max(1) as u64)
+                            as u32;
                     }
-                    let seg_path = output_dir.join(format!("{file_prefix}_part{segment_index:03}.flv"));
                     if let Ok(mut card) = room_state.lock() {
-                        card.flv_path = Some(seg_path.to_string_lossy().to_string());
+                        card.status = LiveRoomStatus::Recording;
+                        card.duration_sec = elapsed;
+                        card.bitrate_kbps = current_bitrate_kbps;
+                        card.repaired_timestamp_count = repairer.repaired_timestamp_count();
+                        card.segment_count = repairer.segment_count();
                     }
-                    let mut next = OpenOptions::new().create(true).write(true).truncate(true).open(seg_path)?;
-                    next.write_all(&header_bytes)?;
-                    current_file = Some(next);
+                    last_card_update = Instant::now();
                 }
             }
         }
 
-        let elapsed = started.elapsed().as_secs().max(1);
-        let bitrate_kbps = ((total_bytes * 8) / (elapsed * 1000)) as u32;
-        if let Ok(mut card) = room_state.lock() {
-            card.status = LiveRoomStatus::Recording;
-            card.duration_sec = elapsed;
-            card.bitrate_kbps = bitrate_kbps;
-            card.repaired_timestamp_count = repairer.repaired_timestamp_count();
-            card.segment_count = repairer.segment_count();
-            if let Ok(dm) = danmaku.lock() {
-                card.danmaku_density = dm.compute_density_curve();
+        if let Some((mut pull_child, _)) = hls_puller.take() {
+            let _ = pull_child.kill().await;
+        }
+        if let Some(mut file) = current_file.take() {
+            let _ = file.flush();
+        }
+        flush_danmaku_lock_free(&danmaku, &room_state, &xml_path, &events_json_path);
+
+        if cancel.is_cancelled() || !allow_reconnect {
+            break;
+        }
+
+        // 若本连接已有有效音视频落盘，安全切至下一分段并记录累计时间偏移供 HLS 连续播放
+        if session_bytes > 0 {
+            hls_ts_offset_ms = hls_last_written_ts_ms
+                .max(hls_ts_offset_ms.saturating_add(repairer.last_output_ts_ms()))
+                .saturating_add(33);
+            hls_header_sent = true;
+            let next_seg = repairer.segment_count().saturating_add(1);
+            repairer.reset_for_reconnect(next_seg);
+            reconnect_attempt = reconnect_attempt.wrapping_add(1);
+            consecutive_offline = 0;
+        } else {
+            reconnect_attempt = reconnect_attempt.wrapping_add(1);
+        }
+
+        let backoff_secs = (2 + (reconnect_attempt as u64).min(6)).min(8);
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+        }
+
+        // 重新拉取最新流地址与备用 CDN Host，仅当连续 3 次确认未开播时才真正结束录制
+        match fetch_bilibili_room_info_with_host(
+            &api_client,
+            room_id,
+            options.cookie.as_deref(),
+            options.preferred_qn,
+            reconnect_attempt,
+        )
+        .await
+        {
+            Ok(info) if info.is_live => {
+                consecutive_offline = 0;
+                if let Some(next_url) = info.flv_url {
+                    current_url = next_url;
+                }
+            }
+            Ok(_) => {
+                // 兼容主播短暂重启 OBS / 换班切流（约 30 秒宽限期），连续 5 次确认未开播再真正结束录制
+                consecutive_offline = consecutive_offline.saturating_add(1);
+                if consecutive_offline >= 5 {
+                    break;
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(6)) => {}
+                }
+            }
+            Err(_) => {
+                // 瞬时网络抖动，继续退避重连直至用户手动停止
             }
         }
     }
 
-    if let Some((mut pull_child, _)) = hls_puller.take() {
-        let _ = pull_child.kill().await;
-    }
+    ws_cancel.cancel();
 
     if let Some((mut child, mut stdin)) = hls_muxer.take() {
         let _ = stdin.shutdown().await;
         drop(stdin);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         let _ = child.kill().await;
     }
 
-    if let Some(mut file) = current_file {
-        let _ = file.flush();
-    }
-    let xml_path = output_dir.join(format!("{file_prefix}_danmaku.xml"));
-    if let Ok(dm) = danmaku.lock() {
-        let _ = std::fs::write(xml_path, dm.to_bilibili_xml());
-    }
+    flush_danmaku_lock_free(&danmaku, &room_state, &xml_path, &events_json_path);
     Ok(())
 }

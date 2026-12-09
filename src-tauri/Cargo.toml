@@ -1,6 +1,6 @@
 [package]
 name = "biliclip-studio"
-version = "0.1.0"
+version = "1.1.0"
 description = "BiliClip Studio — 跨平台 Bilibili 直播录播与 AI 声纹字幕桌面工作台"
 authors = ["BiliClip Studio Team"]
 edition = "2021"

@@ -111,6 +111,50 @@ describe('桌面三栏工作台、JASSUB 实时预览同步与 FLOW-BILICLIP-003
       listVoiceprintModels: async () => [DEFAULT_ASOUL_MODEL_PACK],
       listEnrolledSpeakers: async () => [],
       detectHardwareEncoder: async () => 'h264_nvenc',
+      pickDirectory: async () => 'E:\\LiveRecords',
+      getRoomLiveEvents: async (roomId: number) => ({
+        roomId,
+        danmakuXmlPath: `E:\\LiveRecords\\乃琳Queen_danmaku.xml`,
+        eventsJsonPath: `E:\\LiveRecords\\乃琳Queen_events.json`,
+        danmakuCount: 1,
+        superChatCount: 1,
+        giftCount: 2,
+        guardCount: 1,
+        recentDanmaku: [
+          {
+            offsetSec: 12,
+            timestamp: 1733558405,
+            uid: 10086,
+            userName: '奶淇琳A',
+            color: 16777215,
+            text: '这首太绝了',
+          },
+        ],
+        superChats: [
+          {
+            offsetSec: 25,
+            timestamp: 1733558410,
+            uid: 202601,
+            userName: '超级奶淇琳',
+            priceCny: 50,
+            durationSec: 120,
+            backgroundColor: '#FB7299',
+            message: '加油乃琳！',
+          },
+        ],
+        guards: [
+          {
+            offsetSec: 45,
+            timestamp: 1733558430,
+            uid: 404,
+            userName: '新舰长',
+            guardLevel: 3,
+            guardName: '舰长',
+            count: 1,
+            priceCny: 198,
+          },
+        ],
+      }),
       subscribeLiveRoom: async (roomId: number) => ({
         roomId,
         anchorName: `集成测试主播 #${roomId}`,
@@ -404,6 +448,40 @@ describe('桌面三栏工作台、JASSUB 实时预览同步与 FLOW-BILICLIP-003
           const latestClip = useWorkspaceStore.getState().clips[0];
           expect(latestClip?.title).toContain('集成测试主播 #7777');
           const latestClipId = latestClip?.clipId ?? '';
+
+          // 验证独立的全局设置弹窗：配置公共录播目录并同步更新
+          fireEvent.click(screen.getByTestId('open-settings-btn'));
+          await waitFor(() => {
+            expect(screen.getByTestId('studio-settings-modal')).toBeDefined();
+          });
+          fireEvent.click(screen.getByTestId('pick-recording-dir-btn'));
+          await waitFor(() => {
+            const input = screen.getByTestId('recording-dir-input') as HTMLInputElement;
+            expect(input.value).toBe('E:\\LiveRecords');
+          });
+          fireEvent.click(screen.getByTestId('close-settings-btn'));
+
+          // 验证实时弹幕/SC 面板切换展示与切片列表删除功能
+          fireEvent.click(screen.getByTestId('live-events-tab-btn'));
+          await waitFor(() => {
+            expect(screen.getByTestId('live-events-panel')).toBeDefined();
+            expect(screen.getByTestId('live-sc-item-0').textContent).toContain('超级奶淇琳');
+            expect(screen.getByTestId('live-sc-item-0').textContent).toContain('加油乃琳！');
+          });
+          fireEvent.click(screen.getByTestId('live-clips-tab-btn'));
+          await waitFor(() => {
+            expect(screen.getByTestId(`send-to-subtitle-${latestClipId}`)).toBeDefined();
+          });
+          const deletableClip = useWorkspaceStore
+            .getState()
+            .clips.find((c) => c.roomId !== null && c.clipId !== latestClipId);
+          expect(deletableClip).toBeDefined();
+          fireEvent.click(screen.getByTestId(`delete-clip-btn-${deletableClip?.clipId ?? ''}`));
+          await waitFor(() => {
+            expect(
+              useWorkspaceStore.getState().clips.some((c) => c.clipId === deletableClip?.clipId),
+            ).toBe(false);
+          });
 
           // 验证直播间卡片支持删除操作
           fireEvent.click(screen.getByTestId('delete-room-btn-7777'));
