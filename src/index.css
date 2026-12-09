@@ -1,0 +1,94 @@
+:root {
+  color-scheme: dark;
+  --bc-bg-stage: #0c0d10;
+  --bc-bg-base: #121316;
+  --bc-bg-panel: #17191e;
+  --bc-bg-container: #1d2026;
+  --bc-bg-elevated: #242830;
+  --bc-border: #2a2f3a;
+  --bc-pink: #fb7299;
+  --bc-cyan: #00aeec;
+  --bc-text: #e6e8ee;
+  --bc-text-dim: #8e95a5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100vh;
+  overflow: hidden;
+  background-color: var(--bc-bg-base);
+  color: var(--bc-text);
+  font-family: 'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+input,
+textarea,
+[contenteditable='true'] {
+  user-select: text;
+}
+
+.bc-tabular {
+  font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 60fps 零重渲染当前播放字幕行高亮（由非响应式 store.subscribe 直接切换 class） */
+.bc-sub-row-playing {
+  background-color: rgba(0, 174, 236, 0.14) !important;
+  box-shadow: inset 3px 0 0 var(--bc-cyan);
+}
+
+.bc-sub-row-selected {
+  background-color: rgba(251, 114, 153, 0.14) !important;
+  box-shadow: inset 3px 0 0 var(--bc-pink);
+}
+
+@keyframes bc-rec-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+
+.bc-rec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background-color: var(--bc-pink);
+  display: inline-block;
+  animation: bc-rec-pulse 1.4s ease-in-out infinite;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2f3542;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #434b5c;
+}

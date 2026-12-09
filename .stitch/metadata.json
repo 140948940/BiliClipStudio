@@ -1,0 +1,26 @@
+{
+  "projectId": "16915056887430988373",
+  "projectTitle": "BiliClip Studio",
+  "designSystem": {
+    "assetId": "assets/9232730905363498537",
+    "displayName": "BiliClip Studio Pro Dark",
+    "colorMode": "DARK",
+    "primaryColor": "#FB7299",
+    "secondaryColor": "#00AEEC",
+    "neutralColor": "#121316"
+  },
+  "screens": [
+    {
+      "id": "4d20d1634b004409a74be15c5704ec92",
+      "slug": "ai-subtitle-aegisub-workbench",
+      "title": "BiliClip Studio — AI Subtitle & Aegisub Workbench",
+      "deviceType": "DESKTOP"
+    },
+    {
+      "id": "e74c41e8c6524b62bb3bc5714944efea",
+      "slug": "voiceprint-model-library",
+      "title": "BiliClip Studio — Voiceprint Model Library & Speaker Enrollment",
+      "deviceType": "DESKTOP"
+    }
+  ]
+}

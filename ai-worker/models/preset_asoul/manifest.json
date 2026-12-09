@@ -1,0 +1,58 @@
+{
+  "modelId": "preset_asoul",
+  "displayName": "预置：枝江 6 人双模型声纹 (CAM++ + WeSpeaker · zhijiang-database)",
+  "version": "3.0.0",
+  "sourceRef": "https://github.com/RicojrH/zhijiang-database (BV15g1xzhERi · CAM++ 192d + WeSpeaker 256d 融合，支持热加载 zhijiang_6members_v3.npz)",
+  "weightsFile": "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+  "weightsReady": false,
+  "inferenceMode": "embedding",
+  "sampleRate": 16000,
+  "featureDim": 80,
+  "threshold": 0.36,
+  "isBuiltin": true,
+  "manifestValid": true,
+  "members": [
+    {
+      "speakerId": "diana",
+      "displayName": "嘉然",
+      "accentColorHex": "#E799B0",
+      "defaultStyleName": "嘉然",
+      "defaultAlignment": 2
+    },
+    {
+      "speakerId": "bella",
+      "displayName": "贝拉",
+      "accentColorHex": "#DB7D74",
+      "defaultStyleName": "贝拉",
+      "defaultAlignment": 2
+    },
+    {
+      "speakerId": "eileen",
+      "displayName": "乃琳",
+      "accentColorHex": "#576690",
+      "defaultStyleName": "乃琳",
+      "defaultAlignment": 2
+    },
+    {
+      "speakerId": "ava",
+      "displayName": "向晚",
+      "accentColorHex": "#9AC8E2",
+      "defaultStyleName": "向晚",
+      "defaultAlignment": 2
+    },
+    {
+      "speakerId": "xinyi",
+      "displayName": "心宜",
+      "accentColorHex": "#C93773",
+      "defaultStyleName": "心宜",
+      "defaultAlignment": 2
+    },
+    {
+      "speakerId": "sinuo",
+      "displayName": "思诺",
+      "accentColorHex": "#7252C0",
+      "defaultStyleName": "思诺",
+      "defaultAlignment": 2
+    }
+  ]
+}

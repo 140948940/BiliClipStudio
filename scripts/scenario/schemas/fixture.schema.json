@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://biliclip.studio/schemas/fixture.schema.json",
+  "title": "离线测试夹具元数据校验规则",
+  "description": "描述测试媒体、模拟 FLV 字节流、弹幕 XML、ASS 字幕与声纹模型包夹具的来源及摘要信息。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "kind", "path", "description", "synthetic"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "description": "夹具唯一标识符。"
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["flv-stream", "mp4-clip", "wav-audio", "ass-subtitle", "danmaku-xml", "voiceprint-pack", "json-contract"],
+      "description": "夹具数据类别。"
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "description": "夹具文件相对于仓库根目录的路径。"
+    },
+    "description": {
+      "type": "string",
+      "minLength": 4,
+      "description": "夹具用途、边界特征与预期验证目标中文说明。"
+    },
+    "synthetic": {
+      "type": "boolean",
+      "description": "是否为代码确定性合成夹具（true）或脱敏真实采集样本（false）。"
+    }
+  }
+}

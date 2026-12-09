@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://biliclip.studio/schemas/flow.schema.json",
+  "title": "OpenSpec 端到端 FLOW 条目校验规则",
+  "description": "定义内嵌于 Requirement 正文中的端到端 FLOW 流程元数据与覆盖场景要求。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["flowId", "name", "scenarios", "stages", "requiredIn"],
+  "properties": {
+    "flowId": {
+      "type": "string",
+      "pattern": "^FLOW-[A-Z0-9]+(?:-[A-Z0-9]+)*-[0-9]{3}$",
+      "description": "全局唯一的端到端流程编号。"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 2,
+      "description": "端到端业务流程中文名称。"
+    },
+    "scenarios": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "pattern": "^SCN-[A-Z0-9]+(?:-[A-Z0-9]+)*-[0-9]{3}$",
+        "description": "必须已在活跃 OpenSpec 中注册的 Scenario ID。"
+      },
+      "description": "本端到端流程串联验证的 Scenario ID 列表。"
+    },
+    "stages": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "string",
+        "minLength": 2,
+        "description": "单个连续执行阶段的名称描述。"
+      },
+      "description": "在单次无中断运行中依次经过的业务阶段。"
+    },
+    "requiredIn": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "description": "必须属于 integration 或 platform 级别的测试工程 ID。"
+      },
+      "description": "要求完整跑通该 FLOW 的集成或平台测试工程列表。"
+    }
+  }
+}

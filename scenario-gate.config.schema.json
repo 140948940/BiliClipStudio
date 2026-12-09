@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://biliclip.studio/schemas/scenario-gate.config.schema.json",
+  "title": "OpenSpec 场景门禁配置校验规则",
+  "description": "约束 OpenSpec 活跃规范扫描路径、Scenario/FLOW ID 正则以及验收报告对账目录。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "$schema",
+    "schemaVersion",
+    "specRoots",
+    "excludePathSegments",
+    "patterns",
+    "reportsDirTemplate",
+    "schemas"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "当前配置文件对应的 JSON Schema 路径。"
+    },
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "门禁配置协议版本号。"
+    },
+    "specRoots": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "description": "活跃 OpenSpec 扫描根路径。" },
+      "description": "参与场景清单提取的活跃 OpenSpec 根目录列表。"
+    },
+    "excludePathSegments": {
+      "type": "array",
+      "items": { "type": "string", "description": "扫描时必须排除的路径段名称（例如 archive）。" },
+      "description": "排除出活跃规范清单的归档或临时目录段。"
+    },
+    "patterns": {
+      "type": "object",
+      "description": "结构化编号命名正则表达式集合。",
+      "additionalProperties": false,
+      "required": ["scenarioId", "flowId", "caseKey", "checkpointKey"],
+      "properties": {
+        "scenarioId": {
+          "type": "string",
+          "description": "Scenario ID 正则表达式，全局唯一。"
+        },
+        "flowId": {
+          "type": "string",
+          "description": "端到端 FLOW ID 正则表达式，全局唯一。"
+        },
+        "caseKey": {
+          "type": "string",
+          "description": "测试用例 slug 正则表达式。"
+        },
+        "checkpointKey": {
+          "type": "string",
+          "description": "检查点键名 slug 正则表达式。"
+        }
+      }
+    },
+    "reportsDirTemplate": {
+      "type": "string",
+      "description": "统一批次测试报告输出目录模板，支持 <VERIFY_RUN_ID> 占位符。"
+    },
+    "schemas": {
+      "type": "object",
+      "description": "门禁脚本内置引用的子 Schema 路径集合。",
+      "additionalProperties": false,
+      "required": ["verification", "flow", "fixture"],
+      "properties": {
+        "verification": {
+          "type": "string",
+          "description": "json verification 块校验 Schema 路径。"
+        },
+        "flow": {
+          "type": "string",
+          "description": "端到端 FLOW 记录校验 Schema 路径。"
+        },
+        "fixture": {
+          "type": "string",
+          "description": "测试夹具元数据校验 Schema 路径。"
+        }
+      }
+    }
+  }
+}

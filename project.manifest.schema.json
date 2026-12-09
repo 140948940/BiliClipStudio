@@ -1,0 +1,192 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://biliclip.studio/schemas/project.manifest.schema.json",
+  "title": "BiliClip Studio 项目清单元数据校验规则",
+  "description": "定义 Monorepo 模块划分、测试工程拓扑、指纹摘要输入以及组件体积红线的机器可读清单结构。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "$schema",
+    "schemaVersion",
+    "project",
+    "modules",
+    "testProjects",
+    "fingerprints",
+    "limits"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "当前清单所遵循的 JSON Schema 相对路径或 URI。"
+    },
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "项目清单协议版本号，当前固定为 1。"
+    },
+    "project": {
+      "type": "object",
+      "description": "项目基础标识信息。",
+      "additionalProperties": false,
+      "required": ["name", "slug", "runtime"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "项目完整显示名称。"
+        },
+        "slug": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]+$",
+          "description": "项目小写短标识符，用于脚本、报告与产物目录命名。"
+        },
+        "runtime": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "description": "参与构建与运行的单一运行时名称。"
+          },
+          "description": "项目包含的核心运行时列表。"
+        }
+      }
+    },
+    "modules": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Monorepo 内各核心业务与基础设施模块声明。",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "root", "language", "description"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]+$",
+            "description": "模块唯一短标识符。"
+          },
+          "root": {
+            "type": "string",
+            "minLength": 1,
+            "description": "模块相对于仓库根目录的路径。"
+          },
+          "language": {
+            "type": "string",
+            "enum": ["typescript", "rust", "python"],
+            "description": "模块主要实现语言。"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "description": "模块核心职责中文说明。"
+          }
+        }
+      }
+    },
+    "testProjects": {
+      "type": "array",
+      "minItems": 1,
+      "description": "参与 OpenSpec 场景对账的测试工程集合。",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "class", "runner", "reportFile", "description"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]+$",
+            "description": "测试工程唯一标识，在 OpenSpec requiredIn 中引用。"
+          },
+          "class": {
+            "type": "string",
+            "enum": ["unit", "integration", "platform"],
+            "description": "测试工程层级分类：unit 仅承载 module 用例，integration/platform 承载 behavior 与 engineering 用例。"
+          },
+          "runner": {
+            "type": "string",
+            "enum": ["vitest", "cargo", "pytest"],
+            "description": "执行该测试工程所使用的测试运行器。"
+          },
+          "reportFile": {
+            "type": "string",
+            "minLength": 1,
+            "description": "该测试工程在 artifacts/<VERIFY_RUN_ID>/reports/ 下输出的 JSON 报告文件名。"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "description": "该测试工程所验证的范围说明。"
+          }
+        }
+      }
+    },
+    "fingerprints": {
+      "type": "object",
+      "description": "用于计算 SHA-256 新鲜度摘要的四类输入路径集合。",
+      "additionalProperties": false,
+      "required": ["sourceInputs", "specInputs", "contractInputs", "fixtureInputs"],
+      "properties": {
+        "sourceInputs": {
+          "type": "array",
+          "items": { "type": "string", "description": "源码文件或目录路径。" },
+          "description": "纳入 sourceDigest 计算的核心业务源码目录或文件。"
+        },
+        "specInputs": {
+          "type": "array",
+          "items": { "type": "string", "description": "规范目录或配置文件路径。" },
+          "description": "纳入 specDigest 计算的 OpenSpec 规范与门禁配置文件。"
+        },
+        "contractInputs": {
+          "type": "array",
+          "items": { "type": "string", "description": "跨语言数据契约文件路径。" },
+          "description": "纳入 contractDigest 计算的前端 TS、Rust 与 Python 数据契约文件。"
+        },
+        "fixtureInputs": {
+          "type": "array",
+          "items": { "type": "string", "description": "测试夹具目录或文件路径。" },
+          "description": "纳入 fixtureDigest 计算的离线样本与夹具路径。"
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "description": "代码结构与架构治理红线阈值。",
+      "additionalProperties": false,
+      "required": [
+        "maxComponentLines",
+        "ipcFacadeFile",
+        "rustCoreDir",
+        "forbiddenComponentImports",
+        "forbiddenRustCoreSymbols"
+      ],
+      "properties": {
+        "maxComponentLines": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 500,
+          "description": "单个 React 组件文件（src/components/*.tsx）允许的最大行数。"
+        },
+        "ipcFacadeFile": {
+          "type": "string",
+          "minLength": 1,
+          "description": "前端唯一允许导入 Tauri IPC API 的门面文件相对路径。"
+        },
+        "rustCoreDir": {
+          "type": "string",
+          "minLength": 1,
+          "description": "必须保持无头化（禁止依赖 AppHandle）的 Rust 核心目录相对路径。"
+        },
+        "forbiddenComponentImports": {
+          "type": "array",
+          "items": { "type": "string", "description": "禁止在 IPC 门面之外直接导入的包前缀。" },
+          "description": "除 ipcFacadeFile 外禁止在前端业务源码中直接导入的模块前缀。"
+        },
+        "forbiddenRustCoreSymbols": {
+          "type": "array",
+          "items": { "type": "string", "description": "Rust core 层禁止出现的桌面壳符号名。" },
+          "description": "Rust core 业务目录禁止引用的桌面框架符号列表。"
+        }
+      }
+    }
+  }
+}

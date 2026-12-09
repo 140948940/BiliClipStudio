@@ -1,0 +1,923 @@
+use crate::core::bili_auth::{
+    clear_persisted_bili_auth, generate_bili_qr, load_persisted_bili_auth, logged_out_status,
+    persist_bili_auth, poll_bili_qr, verify_bili_cookie,
+};
+use crate::core::ffmpeg::{resolve_ffmpeg_binary, run_lossless_clip};
+use crate::core::font_scanner::{find_font_file_by_name, scan_all_system_fonts};
+use crate::core::live_recorder::{
+    fetch_bilibili_room_info_with_cookie, prepare_fresh_hls_session, record_flv_stream_to_disk,
+    sanitize_filename_segment,
+};
+use crate::core::task_manager::TaskManager;
+use crate::models::schema::{
+    ClipAsset, IpcErrorPayload, LiveRoomCard, LiveRoomStatus, RegisteredLocalMedia,
+    StartRecordingRequest, SystemFontItem, TimeshiftClipRequest, TimeshiftClipResult,
+};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use reqwest::Client;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::sync::CancellationToken;
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::services::ServeDir;
+
+/// 本地 `axum` 流媒体、直播录制控制与字体服务的无头运行状态。
+pub struct LocalServerState {
+    pub base_url: String,
+    pub hls_root: PathBuf,
+    pub clips_root: PathBuf,
+    pub recordings_root: PathBuf,
+    pub font_dirs: Vec<PathBuf>,
+    pub task_manager: TaskManager,
+    pub http_client: Client,
+    pub rooms: Mutex<HashMap<u64, Arc<Mutex<LiveRoomCard>>>>,
+    pub clips: Mutex<Vec<ClipAsset>>,
+    pub local_media: Arc<Mutex<HashMap<String, PathBuf>>>,
+    pub bili_cookie: Arc<Mutex<Option<String>>>,
+    pub bili_auth_file: PathBuf,
+}
+
+impl LocalServerState {
+    /// 构造无头本地服务状态。
+    pub fn new(
+        base_url: String,
+        hls_root: PathBuf,
+        clips_root: PathBuf,
+        recordings_root: PathBuf,
+        font_dirs: Vec<PathBuf>,
+    ) -> Self {
+        let auth_file = recordings_root
+            .parent()
+            .unwrap_or(&recordings_root)
+            .join("bili_auth.dat");
+        let (cookie, _) = load_persisted_bili_auth(&auth_file);
+        Self::with_shared(
+            base_url,
+            hls_root,
+            clips_root,
+            recordings_root,
+            font_dirs,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(cookie)),
+            auth_file,
+        )
+    }
+
+    /// 构造与桌面端共享本地媒体表及 B 站登录态的服务状态。
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_shared(
+        base_url: String,
+        hls_root: PathBuf,
+        clips_root: PathBuf,
+        recordings_root: PathBuf,
+        font_dirs: Vec<PathBuf>,
+        local_media: Arc<Mutex<HashMap<String, PathBuf>>>,
+        bili_cookie: Arc<Mutex<Option<String>>>,
+        bili_auth_file: PathBuf,
+    ) -> Self {
+        let _ = std::fs::create_dir_all(&hls_root);
+        let _ = std::fs::create_dir_all(&clips_root);
+        let _ = std::fs::create_dir_all(&recordings_root);
+        Self {
+            base_url,
+            hls_root,
+            clips_root,
+            recordings_root,
+            font_dirs,
+            task_manager: TaskManager::new(),
+            http_client: Client::new(),
+            rooms: Mutex::new(HashMap::new()),
+            clips: Mutex::new(Vec::new()),
+            local_media,
+            bili_cookie,
+            bili_auth_file,
+        }
+    }
+
+    /// 读取当前已登录 B 站 Cookie。
+    pub fn current_cookie(&self) -> Option<String> {
+        self.bili_cookie.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+/// 将本地磁盘视频文件注册至本地 HTTP Range 流媒体映射表，供 `<video>` 流畅预览播放。
+pub fn register_local_media_path(
+    local_media: &Arc<Mutex<HashMap<String, PathBuf>>>,
+    base_url: &str,
+    video_path: &str,
+) -> anyhow::Result<RegisteredLocalMedia> {
+    let trimmed = video_path.trim().trim_matches('"').trim_matches('\'');
+    let path = PathBuf::from(trimmed);
+    if !path.is_file() {
+        anyhow::bail!("未找到本地视频文件: {trimmed}");
+    }
+    let token = format!("local-{}", uuid::Uuid::new_v4().simple());
+    if let Ok(mut guard) = local_media.lock() {
+        guard.insert(token.clone(), path.clone());
+    }
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("本地视频")
+        .to_string();
+    Ok(RegisteredLocalMedia {
+        stream_url: format!("{base_url}/media/{token}"),
+        title,
+        video_path: path.to_string_lossy().to_string(),
+    })
+}
+
+/// 获取当前操作系统的默认系统字体目录列表。
+pub fn default_system_font_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(windir) = std::env::var("WINDIR") {
+            dirs.push(PathBuf::from(windir).join("Fonts"));
+        } else {
+            dirs.push(PathBuf::from("C:/Windows/Fonts"));
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local_app).join("Microsoft/Windows/Fonts"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/System/Library/Fonts"));
+        dirs.push(PathBuf::from("/Library/Fonts"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        dirs.push(PathBuf::from("/usr/share/fonts"));
+        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+    }
+    dirs.into_iter().filter(|d| d.exists()).collect()
+}
+
+/// 扫描本机全部系统/用户字体目录，提取真实中英文字体族名并生成 `/fonts/<filename>` 清单。
+pub fn scan_system_fonts(font_dirs: &[PathBuf], base_url: &str) -> Vec<SystemFontItem> {
+    scan_all_system_fonts(font_dirs, base_url)
+}
+
+/// 校验单个路径段是否安全（严格阻断 `..`、斜杠、反斜杠与空字节路径穿越）。
+pub fn is_safe_filename(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.contains("..")
+        && !segment.contains('/')
+        && !segment.contains('\\')
+        && !segment.contains('\0')
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoomIdPayload {
+    room_id: u64,
+}
+
+/// 构造无头可测试的 `axum` Router（媒体分片 + 字体 + 直播录播/切片 HTTP REST API）。
+pub fn build_local_router(state: Arc<LocalServerState>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let clips_service = ServeDir::new(state.clips_root.clone());
+
+    Router::new()
+        .route("/health", get(|| async { Json(serde_json::json!({ "ok": true })) }))
+        .route("/api/workspace", get(handle_workspace_info))
+        .route("/api/fonts", get(handle_list_fonts))
+        .route("/api/live/rooms", get(handle_list_rooms))
+        .route("/api/live/rooms/{room_id}", delete(handle_remove_room))
+        .route("/api/live/subscribe", post(handle_subscribe_room))
+        .route("/api/live/start", post(handle_start_recording))
+        .route("/api/live/stop", post(handle_stop_recording))
+        .route("/api/live/clip", post(handle_export_clip))
+        .route("/api/clips", get(handle_list_clips))
+        .route("/api/media/register", post(handle_register_local_media))
+        .route("/api/bili/status", get(handle_bili_status))
+        .route("/api/bili/qr/generate", post(handle_bili_qr_generate))
+        .route("/api/bili/qr/poll", post(handle_bili_qr_poll))
+        .route("/api/bili/cookie", post(handle_bili_cookie_login))
+        .route("/api/bili/logout", post(handle_bili_logout))
+        .route("/media/{token}", get(handle_serve_local_media))
+        .route("/fonts/{filename}", get(handle_serve_font))
+        .route("/hls/{room_id}/{filename}", get(handle_serve_hls))
+        .route("/hls/{room_id}/{session_id}/{filename}", get(handle_serve_hls_session))
+        .nest_service("/clips", clips_service)
+        .with_state(state)
+        .layer(cors)
+}
+
+async fn handle_workspace_info(State(state): State<Arc<LocalServerState>>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "baseUrl": state.base_url,
+        "recordingsRoot": state.recordings_root.to_string_lossy(),
+        "clipsRoot": state.clips_root.to_string_lossy(),
+        "hlsRoot": state.hls_root.to_string_lossy(),
+    }))
+}
+
+async fn handle_list_fonts(State(state): State<Arc<LocalServerState>>) -> Json<Vec<SystemFontItem>> {
+    let fonts = scan_system_fonts(&state.font_dirs, &state.base_url);
+    Json(fonts)
+}
+
+async fn handle_list_rooms(State(state): State<Arc<LocalServerState>>) -> Json<Vec<LiveRoomCard>> {
+    let mut out = Vec::new();
+    if let Ok(guard) = state.rooms.lock() {
+        for arc in guard.values() {
+            if let Ok(card) = arc.lock() {
+                out.push(card.clone());
+            }
+        }
+    }
+    out.sort_by_key(|r| r.room_id);
+    Json(out)
+}
+
+async fn handle_list_clips(State(state): State<Arc<LocalServerState>>) -> Json<Vec<ClipAsset>> {
+    let list = state.clips.lock().map(|g| g.clone()).unwrap_or_default();
+    Json(list)
+}
+
+async fn handle_subscribe_room(
+    State(state): State<Arc<LocalServerState>>,
+    Json(payload): Json<RoomIdPayload>,
+) -> Response {
+    let room_id = payload.room_id;
+    let cookie = state.current_cookie();
+    let default_dir = state.recordings_root.join(format!("room_{room_id}"));
+    let card = match fetch_bilibili_room_info_with_cookie(
+        &state.http_client,
+        room_id,
+        cookie.as_deref(),
+        None,
+    )
+    .await {
+        Ok(info) => {
+            let anchor_dir = sanitize_filename_segment(&info.anchor_name, &format!("room_{}", info.real_room_id));
+            LiveRoomCard {
+                room_id: info.real_room_id,
+                anchor_name: info.anchor_name,
+                title: info.title,
+                status: if info.is_live {
+                    LiveRoomStatus::Live
+                } else {
+                    LiveRoomStatus::Offline
+                },
+                bitrate_kbps: 0,
+                duration_sec: 0,
+                repaired_timestamp_count: 0,
+                segment_count: 0,
+                timeshift_hls_url: None,
+                save_dir: Some(
+                    state
+                        .recordings_root
+                        .join(anchor_dir)
+                        .to_string_lossy()
+                        .to_string(),
+                ),
+                flv_path: None,
+                recording_task_id: None,
+                danmaku_density: Vec::new(),
+            }
+        }
+        Err(err) => LiveRoomCard {
+            room_id,
+            anchor_name: format!("B站直播间 #{room_id}"),
+            title: format!("房间查询失败: {err}"),
+            status: LiveRoomStatus::Offline,
+            bitrate_kbps: 0,
+            duration_sec: 0,
+            repaired_timestamp_count: 0,
+            segment_count: 0,
+            timeshift_hls_url: None,
+            save_dir: Some(default_dir.to_string_lossy().to_string()),
+            flv_path: None,
+            recording_task_id: None,
+            danmaku_density: Vec::new(),
+        },
+    };
+
+    if let Ok(mut guard) = state.rooms.lock() {
+        guard.insert(card.room_id, Arc::new(Mutex::new(card.clone())));
+    }
+    Json(card).into_response()
+}
+
+async fn handle_start_recording(
+    State(state): State<Arc<LocalServerState>>,
+    Json(req): Json<StartRecordingRequest>,
+) -> Response {
+    let cookie = state.current_cookie();
+    let info = match fetch_bilibili_room_info_with_cookie(
+        &state.http_client,
+        req.room_id,
+        cookie.as_deref(),
+        req.qn,
+    )
+    .await {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(IpcErrorPayload::new(
+                    "ROOM_QUERY_FAILED",
+                    "查询直播间信息失败",
+                    Some(err.to_string()),
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    let Some(flv_url) = info.flv_url else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(IpcErrorPayload::new(
+                "ROOM_OFFLINE",
+                "目标直播间当前未开播或暂无可用直播流",
+                None,
+            )),
+        )
+            .into_response();
+    };
+
+    let anchor_dir = sanitize_filename_segment(&info.anchor_name, &format!("room_{}", info.real_room_id));
+    let output_dir = req
+        .output_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.recordings_root.join(&anchor_dir));
+    let (session_id, hls_room_dir) = prepare_fresh_hls_session(&state.hls_root, info.real_room_id);
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let first_flv = output_dir.join(format!("{anchor_dir}_{stamp}_part001.flv"));
+
+    let task_id = format!("rec-{}-{}", info.real_room_id, uuid::Uuid::new_v4().simple());
+    let token = state.task_manager.register(&task_id);
+    let hls_url = format!("{}/hls/{}/{session_id}/index.m3u8", state.base_url, info.real_room_id);
+
+    let card = LiveRoomCard {
+        room_id: info.real_room_id,
+        anchor_name: info.anchor_name,
+        title: info.title,
+        status: LiveRoomStatus::Recording,
+        bitrate_kbps: 0,
+        duration_sec: 0,
+        repaired_timestamp_count: 0,
+        segment_count: 1,
+        timeshift_hls_url: Some(hls_url),
+        save_dir: Some(output_dir.to_string_lossy().to_string()),
+        flv_path: Some(first_flv.to_string_lossy().to_string()),
+        recording_task_id: Some(task_id.clone()),
+        danmaku_density: Vec::new(),
+    };
+
+    let room_arc = Arc::new(Mutex::new(card.clone()));
+    if let Ok(mut guard) = state.rooms.lock() {
+        if let Some(prev_arc) = guard.get(&info.real_room_id) {
+            if let Ok(prev_card) = prev_arc.lock() {
+                if let Some(prev_tid) = &prev_card.recording_task_id {
+                    state.task_manager.cancel(prev_tid);
+                }
+            }
+        }
+        guard.insert(info.real_room_id, room_arc.clone());
+    }
+
+    let client = state.http_client.clone();
+    let manager = state.task_manager.clone();
+    tokio::spawn(async move {
+        let res = record_flv_stream_to_disk(
+            client,
+            flv_url,
+            info.real_room_id,
+            output_dir,
+            Some(hls_room_dir),
+            room_arc.clone(),
+            token,
+        )
+        .await;
+        manager.complete(&task_id);
+        if let Ok(mut c) = room_arc.lock() {
+            c.status = if res.is_ok() {
+                LiveRoomStatus::Live
+            } else {
+                LiveRoomStatus::Error
+            };
+            c.recording_task_id = None;
+        }
+    });
+
+    Json(card).into_response()
+}
+
+async fn handle_stop_recording(
+    State(state): State<Arc<LocalServerState>>,
+    Json(payload): Json<RoomIdPayload>,
+) -> Response {
+    let room_arc = state
+        .rooms
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&payload.room_id).cloned());
+    let Some(arc) = room_arc else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(IpcErrorPayload::new("ROOM_NOT_FOUND", "未找到该直播间", None)),
+        )
+            .into_response();
+    };
+    let updated = if let Ok(mut card) = arc.lock() {
+        if let Some(tid) = card.recording_task_id.take() {
+            state.task_manager.cancel(&tid);
+        }
+        card.status = LiveRoomStatus::Live;
+        card.timeshift_hls_url = None;
+        card.bitrate_kbps = 0;
+        card.clone()
+    } else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(IpcErrorPayload::new("STATE_LOCK_ERROR", "更新房间状态失败", None)),
+        )
+            .into_response();
+    };
+    Json(updated).into_response()
+}
+
+async fn handle_export_clip(
+    State(state): State<Arc<LocalServerState>>,
+    Json(mut req): Json<TimeshiftClipRequest>,
+) -> Response {
+    // 若前端未传具体路径，自动定位当前房间最新 FLV 录制文件
+    if req.input_path.trim().is_empty() || !Path::new(&req.input_path).is_file() {
+        if let Ok(guard) = state.rooms.lock() {
+            if let Some(arc) = guard.get(&req.room_id) {
+                if let Ok(card) = arc.lock() {
+                    if let Some(flv) = &card.flv_path {
+                        req.input_path = flv.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    let ffmpeg = resolve_ffmpeg_binary();
+    let token = state
+        .task_manager
+        .register(format!("clip-{}", uuid::Uuid::new_v4().simple()));
+    match run_lossless_clip(&ffmpeg, &req, &state.clips_root, &state.base_url, token).await {
+        Ok(res) => {
+            if let Ok(mut list) = state.clips.lock() {
+                list.insert(0, res.clip.clone());
+            }
+            Json::<TimeshiftClipResult>(res).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(IpcErrorPayload::new(
+                "LOSSLESS_CLIP_FAILED",
+                "无损切片导出失败",
+                Some(err.to_string()),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_serve_font(
+    State(state): State<Arc<LocalServerState>>,
+    AxumPath(filename): AxumPath<String>,
+) -> Response {
+    if !is_safe_filename(&filename) {
+        return (StatusCode::BAD_REQUEST, "非法字体文件名").into_response();
+    }
+
+    if let Some(candidate) = find_font_file_by_name(&state.font_dirs, &filename) {
+        return serve_file_with_mime(&candidate, mime_for_font(&filename), false).await;
+    }
+    (StatusCode::NOT_FOUND, "未找到指定字体文件").into_response()
+}
+
+async fn handle_serve_hls(
+    State(state): State<Arc<LocalServerState>>,
+    AxumPath((room_id, filename)): AxumPath<(String, String)>,
+) -> Response {
+    if !is_safe_filename(&room_id) || !is_safe_filename(&filename) {
+        return (StatusCode::BAD_REQUEST, "非法时移流路径").into_response();
+    }
+    let path = state.hls_root.join(&room_id).join(&filename);
+    serve_hls_file(&path, &filename).await
+}
+
+async fn handle_serve_hls_session(
+    State(state): State<Arc<LocalServerState>>,
+    AxumPath((room_id, session_id, filename)): AxumPath<(String, String, String)>,
+) -> Response {
+    if !is_safe_filename(&room_id)
+        || !is_safe_filename(&session_id)
+        || !is_safe_filename(&filename)
+    {
+        return (StatusCode::BAD_REQUEST, "非法时移流路径").into_response();
+    }
+    let path = state.hls_root.join(&room_id).join(&session_id).join(&filename);
+    serve_hls_file(&path, &filename).await
+}
+
+async fn serve_hls_file(path: &Path, filename: &str) -> Response {
+    if !path.is_file() {
+        return (StatusCode::NOT_FOUND, "未找到时移分片").into_response();
+    }
+    let is_playlist = filename.ends_with(".m3u8");
+    let mime = if is_playlist {
+        "application/vnd.apple.mpegurl"
+    } else if filename.ends_with(".m4s") || filename.ends_with(".mp4") {
+        "video/mp4"
+    } else {
+        "video/mp2t"
+    };
+    serve_file_with_mime(path, mime, is_playlist).await
+}
+
+async fn serve_file_with_mime(path: &Path, mime: &'static str, no_cache: bool) -> Response {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => {
+            if no_cache {
+                (
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                    ],
+                    bytes,
+                )
+                    .into_response()
+            } else {
+                ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+            }
+        }
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "读取本地媒体文件失败").into_response(),
+    }
+}
+
+fn mime_for_font(filename: &str) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".otf") {
+        "font/otf"
+    } else if lower.ends_with(".woff2") {
+        "font/woff2"
+    } else if lower.ends_with(".ttc") {
+        "font/collection"
+    } else {
+        "font/ttf"
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterMediaPayload {
+    video_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QrPollPayload {
+    qrcode_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CookieLoginPayload {
+    cookie: String,
+}
+
+async fn handle_register_local_media(
+    State(state): State<Arc<LocalServerState>>,
+    Json(payload): Json<RegisterMediaPayload>,
+) -> Response {
+    match register_local_media_path(&state.local_media, &state.base_url, &payload.video_path) {
+        Ok(reg) => Json(reg).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(IpcErrorPayload::new(
+                "LOCAL_MEDIA_NOT_FOUND",
+                "本地视频注册失败",
+                Some(err.to_string()),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+fn mime_for_video(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "flv" => "video/x-flv",
+        "mov" => "video/quicktime",
+        "ts" => "video/mp2t",
+        _ => "video/mp4",
+    }
+}
+
+async fn handle_serve_local_media(
+    State(state): State<Arc<LocalServerState>>,
+    AxumPath(token): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_safe_filename(&token) {
+        return (StatusCode::BAD_REQUEST, "非法媒体标识").into_response();
+    }
+    let path = state
+        .local_media
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&token).cloned());
+    let Some(path) = path else {
+        return (StatusCode::NOT_FOUND, "未找到已注册的本地视频").into_response();
+    };
+    let Ok(meta) = tokio::fs::metadata(&path).await else {
+        return (StatusCode::NOT_FOUND, "本地视频文件不存在").into_response();
+    };
+    let total_len = meta.len();
+    let mime = mime_for_video(&path);
+
+    let (start, end, is_partial) = if let Some(range_hdr) =
+        headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+    {
+        if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+            let mut parts = spec.split('-');
+            let s = parts
+                .next()
+                .and_then(|p| p.parse::<u64>().ok())
+                .unwrap_or(0)
+                .min(total_len.saturating_sub(1));
+            let requested_end = parts
+                .next()
+                .and_then(|p| if p.is_empty() { None } else { p.parse::<u64>().ok() })
+                .unwrap_or_else(|| (s + 4 * 1024 * 1024 - 1).min(total_len.saturating_sub(1)));
+            let clamped_end = requested_end.min(total_len.saturating_sub(1)).max(s);
+            (s, clamped_end, true)
+        } else {
+            (0, total_len.saturating_sub(1), false)
+        }
+    } else {
+        (0, total_len.saturating_sub(1), false)
+    };
+
+    let read_len = (end.saturating_sub(start) + 1).min(8 * 1024 * 1024) as usize;
+    let Ok(mut file) = tokio::fs::File::open(&path).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "打开本地视频失败").into_response();
+    };
+    if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return (StatusCode::RANGE_NOT_SATISFIABLE, "视频偏移越界").into_response();
+    }
+    let mut buf = vec![0u8; read_len];
+    let mut filled = 0;
+    while filled < read_len {
+        match file.read(&mut buf[filled..]).await {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "读取本地视频失败").into_response();
+            }
+        }
+    }
+    buf.truncate(filled);
+    let actual_end = start + (filled as u64).saturating_sub(1);
+
+    if is_partial {
+        let range_val = format!("bytes {start}-{actual_end}/{total_len}");
+        (
+            StatusCode::PARTIAL_CONTENT,
+            [
+                (header::CONTENT_TYPE, mime.to_string()),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (header::CONTENT_RANGE, range_val),
+                (header::CONTENT_LENGTH, filled.to_string()),
+            ],
+            buf,
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime.to_string()),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (header::CONTENT_LENGTH, filled.to_string()),
+            ],
+            buf,
+        )
+            .into_response()
+    }
+}
+
+async fn handle_bili_status(State(state): State<Arc<LocalServerState>>) -> Response {
+    let Some(cookie) = state.current_cookie() else {
+        return Json(logged_out_status()).into_response();
+    };
+    match verify_bili_cookie(&state.http_client, &cookie).await {
+        Ok(status) => Json(status).into_response(),
+        Err(_) => {
+            let (_, cached) = load_persisted_bili_auth(&state.bili_auth_file);
+            Json(cached).into_response()
+        }
+    }
+}
+
+async fn handle_bili_qr_generate(State(state): State<Arc<LocalServerState>>) -> Response {
+    match generate_bili_qr(&state.http_client).await {
+        Ok(session) => Json(session).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(IpcErrorPayload::new(
+                "BILI_QR_FAILED",
+                "生成 B 站登录二维码失败",
+                Some(err.to_string()),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_bili_qr_poll(
+    State(state): State<Arc<LocalServerState>>,
+    Json(payload): Json<QrPollPayload>,
+) -> Response {
+    match poll_bili_qr(&state.http_client, &payload.qrcode_key).await {
+        Ok((poll_res, maybe_cookie)) => {
+            if let (Some(cookie), Some(auth)) = (maybe_cookie, poll_res.auth.as_ref()) {
+                if let Ok(mut guard) = state.bili_cookie.lock() {
+                    *guard = Some(cookie.clone());
+                }
+                let _ = persist_bili_auth(&state.bili_auth_file, &cookie, auth);
+            }
+            Json(poll_res).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(IpcErrorPayload::new(
+                "BILI_QR_POLL_FAILED",
+                "轮询 B 站扫码状态失败",
+                Some(err.to_string()),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_bili_cookie_login(
+    State(state): State<Arc<LocalServerState>>,
+    Json(payload): Json<CookieLoginPayload>,
+) -> Response {
+    match verify_bili_cookie(&state.http_client, &payload.cookie).await {
+        Ok(status) if status.logged_in => {
+            if let Ok(mut guard) = state.bili_cookie.lock() {
+                *guard = Some(payload.cookie.trim().to_string());
+            }
+            let _ = persist_bili_auth(&state.bili_auth_file, payload.cookie.trim(), &status);
+            Json(status).into_response()
+        }
+        Ok(_) => (
+            StatusCode::BAD_REQUEST,
+            Json(IpcErrorPayload::new(
+                "BILI_COOKIE_INVALID",
+                "Cookie 无效或已过期，请检查是否包含有效 SESSDATA",
+                None,
+            )),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(IpcErrorPayload::new(
+                "BILI_COOKIE_VERIFY_FAILED",
+                "校验 B 站 Cookie 失败",
+                Some(err.to_string()),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_bili_logout(State(state): State<Arc<LocalServerState>>) -> Response {
+    if let Ok(mut guard) = state.bili_cookie.lock() {
+        *guard = None;
+    }
+    clear_persisted_bili_auth(&state.bili_auth_file);
+    Json(logged_out_status()).into_response()
+}
+
+async fn handle_remove_room(
+    State(state): State<Arc<LocalServerState>>,
+    AxumPath(room_id): AxumPath<u64>,
+) -> Response {
+    if let Ok(mut guard) = state.rooms.lock() {
+        if let Some(arc) = guard.remove(&room_id) {
+            if let Ok(mut card) = arc.lock() {
+                if let Some(tid) = card.recording_task_id.take() {
+                    state.task_manager.cancel(&tid);
+                }
+            }
+        }
+    }
+    Json(serde_json::json!({ "deleted": true })).into_response()
+}
+
+/// 从 `start_port` 开始依次探测 `n, n+1, n+2, ...` 第一个可用本地回环 TCP 端口（全部被占时回退系统随机端口）。
+pub async fn bind_sequential_tcp_listener(
+    start_port: u16,
+    max_attempts: u16,
+) -> anyhow::Result<(tokio::net::TcpListener, u16)> {
+    for offset in 0..max_attempts {
+        if let Some(candidate) = start_port.checked_add(offset) {
+            if let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", candidate)).await {
+                let actual = listener.local_addr()?.port();
+                return Ok((listener, actual));
+            }
+        }
+    }
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let actual = listener.local_addr()?.port();
+    Ok((listener, actual))
+}
+
+/// 启动本地 `axum` HTTP 服务并返回真实绑定的访问地址（例如 `http://127.0.0.1:18420`）。
+pub async fn spawn_local_server(
+    preferred_port: u16,
+    hls_root: PathBuf,
+    clips_root: PathBuf,
+    recordings_root: PathBuf,
+    font_dirs: Vec<PathBuf>,
+    cancel: CancellationToken,
+) -> anyhow::Result<String> {
+    let auth_file = recordings_root
+        .parent()
+        .unwrap_or(&recordings_root)
+        .join("bili_auth.dat");
+    let (cookie, _) = load_persisted_bili_auth(&auth_file);
+    let (url, _) = spawn_local_server_with_shared(
+        preferred_port,
+        hls_root,
+        clips_root,
+        recordings_root,
+        font_dirs,
+        Arc::new(Mutex::new(HashMap::new())),
+        Arc::new(Mutex::new(cookie)),
+        auth_file,
+        cancel,
+    )
+    .await?;
+    Ok(url)
+}
+
+/// 按 `preferred_port, +1, +2...` 顺延绑定本地 `axum` 服务并返回 `(base_url, actual_port)`。
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_local_server_with_shared(
+    preferred_port: u16,
+    hls_root: PathBuf,
+    clips_root: PathBuf,
+    recordings_root: PathBuf,
+    font_dirs: Vec<PathBuf>,
+    local_media: Arc<Mutex<HashMap<String, PathBuf>>>,
+    bili_cookie: Arc<Mutex<Option<String>>>,
+    bili_auth_file: PathBuf,
+    cancel: CancellationToken,
+) -> anyhow::Result<(String, u16)> {
+    let (listener, port) = bind_sequential_tcp_listener(preferred_port, 64).await?;
+    let base_url = format!("http://127.0.0.1:{port}");
+    let state = Arc::new(LocalServerState::with_shared(
+        base_url.clone(),
+        hls_root,
+        clips_root,
+        recordings_root,
+        font_dirs,
+        local_media,
+        bili_cookie,
+        bili_auth_file,
+    ));
+    let router = build_local_router(state);
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                cancel.cancelled().await;
+            })
+            .await;
+    });
+
+    Ok((base_url, port))
+}

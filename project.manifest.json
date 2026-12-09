@@ -1,0 +1,108 @@
+{
+  "$schema": "./project.manifest.schema.json",
+  "schemaVersion": 1,
+  "project": {
+    "name": "BiliClip Studio",
+    "slug": "biliclip-studio",
+    "runtime": ["tauri-v2-rust", "react18-typescript", "python-ai-sidecar"]
+  },
+  "modules": [
+    {
+      "id": "frontend",
+      "root": "src",
+      "language": "typescript",
+      "description": "React 18 + Ant Design v5 桌面三栏工作台、JASSUB 实时预览、ASS 双向序列化与时间轴波形组件"
+    },
+    {
+      "id": "rust-core",
+      "root": "src-tauri",
+      "language": "rust",
+      "description": "Tauri v2 壳层、无头化 FLV 时间戳修复录制器、axum 时移分片/字体服务与 FFmpeg 无损切片/硬件压制引擎"
+    },
+    {
+      "id": "ai-worker",
+      "root": "ai-worker",
+      "language": "python",
+      "description": "FastAPI 本地推理 Sidecar、人声分离/FunASR 转写、可热加载声纹 ModelPack 路由与叠麦 ASS 自动生成"
+    }
+  ],
+  "testProjects": [
+    {
+      "id": "frontend-unit",
+      "class": "unit",
+      "runner": "vitest",
+      "reportFile": "frontend-unit.json",
+      "description": "前端纯函数单元测试（ASS 双向序列化、弹幕密度曲线、时间码换算与状态纯逻辑）"
+    },
+    {
+      "id": "frontend-integration",
+      "class": "integration",
+      "runner": "vitest",
+      "reportFile": "frontend-integration.json",
+      "description": "前端工作台组件交互、JASSUB 样式即时同步、声纹模型切换与 IPC 门面集成测试"
+    },
+    {
+      "id": "rust-unit",
+      "class": "unit",
+      "runner": "cargo",
+      "reportFile": "rust-unit.json",
+      "description": "Rust FLV Tag 字节解析、时间戳单调修复器、弹幕 XML 与密度统计单元测试"
+    },
+    {
+      "id": "rust-integration",
+      "class": "integration",
+      "runner": "cargo",
+      "reportFile": "rust-integration.json",
+      "description": "Rust axum 时移切片/字体服务、TaskManager 取消与临时目录清理、FFmpeg 切片与压制集成测试"
+    },
+    {
+      "id": "python-unit",
+      "class": "unit",
+      "runner": "pytest",
+      "reportFile": "python-unit.json",
+      "description": "Python 声纹 ModelPack 清单校验、余弦相似度匹配、叠麦拆分与 ASS 导出单元测试"
+    },
+    {
+      "id": "python-integration",
+      "class": "integration",
+      "runner": "pytest",
+      "reportFile": "python-integration.json",
+      "description": "Python FastAPI 端到端四阶段推理管线、第三方 zip 模型包热导入与干声注册 SQLite 集成测试"
+    }
+  ],
+  "fingerprints": {
+    "sourceInputs": [
+      "src",
+      "src-tauri/src",
+      "ai-worker/biliclip_ai",
+      "ai-worker/models"
+    ],
+    "specInputs": [
+      "openspec/specs",
+      "project.manifest.json",
+      "scenario-gate.config.json"
+    ],
+    "contractInputs": [
+      "src/types/project.ts",
+      "src/types/ipc.ts",
+      "src-tauri/src/models/schema.rs",
+      "ai-worker/biliclip_ai/schemas.py"
+    ],
+    "fixtureInputs": [
+      "tests/fixtures"
+    ]
+  },
+  "limits": {
+    "maxComponentLines": 300,
+    "ipcFacadeFile": "src/services/tauriApi.ts",
+    "rustCoreDir": "src-tauri/src/core",
+    "forbiddenComponentImports": [
+      "@tauri-apps/api",
+      "@tauri-apps/plugin-"
+    ],
+    "forbiddenRustCoreSymbols": [
+      "tauri::AppHandle",
+      "AppHandle"
+    ]
+  }
+}

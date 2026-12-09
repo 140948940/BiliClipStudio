@@ -1,0 +1,18 @@
+{
+  "$schema": "./scenario-gate.config.schema.json",
+  "schemaVersion": 1,
+  "specRoots": ["openspec/specs", "openspec/changes"],
+  "excludePathSegments": ["archive"],
+  "patterns": {
+    "scenarioId": "^SCN-[A-Z0-9]+(?:-[A-Z0-9]+)*-[0-9]{3}$",
+    "flowId": "^FLOW-[A-Z0-9]+(?:-[A-Z0-9]+)*-[0-9]{3}$",
+    "caseKey": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "checkpointKey": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+  },
+  "reportsDirTemplate": "artifacts/<VERIFY_RUN_ID>/reports",
+  "schemas": {
+    "verification": "scripts/scenario/schemas/verification.schema.json",
+    "flow": "scripts/scenario/schemas/flow.schema.json",
+    "fixture": "scripts/scenario/schemas/fixture.schema.json"
+  }
+}

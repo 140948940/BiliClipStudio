@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "biliclip-ai-worker"
+version = "0.1.0"
+description = "BiliClip Studio 本地 AI 语音推理 Sidecar（人声分离 / FunASR / 可扩展声纹模型包 / ASS 自动生成）"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "numpy>=1.26.0",
+    "python-multipart>=0.0.12",
+]
+
+[project.optional-dependencies]
+ml = [
+    "onnxruntime>=1.19.0",
+    "kaldi-native-fbank>=1.20.0",
+    "torch>=2.3.0",
+    "qwen-asr>=0.0.6",
+    "transformers>=4.56.0",
+    "accelerate>=1.0.0",
+    "soundfile>=0.12.1",
+    "faster-whisper>=1.1.0",
+    "modelscope>=1.22.0",
+    "demucs>=4.0.1",
+    "audio-separator>=0.20.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+biliclip-ai-worker = "biliclip_ai.server:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["biliclip_ai*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
