@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { defineCase } from '../../scripts/scenario/define-case';
 import { writeScenarioSuiteReport } from '../../scripts/scenario/scenario-reporter';
 import { App } from '../../src/App';
@@ -10,8 +10,10 @@ import {
   setTauriApiClient,
 } from '../../src/services/tauriApi';
 import { usePlaybackStore } from '../../src/stores/usePlaybackStore';
+import { useSettingsStore } from '../../src/stores/useSettingsStore';
 import { useSubtitleStore } from '../../src/stores/useSubtitleStore';
 import { useWorkspaceStore } from '../../src/stores/useWorkspaceStore';
+import { resetManuallyStoppedRooms } from '../../src/hooks/useAutoRecordMonitor';
 import { DEFAULT_ASOUL_MODEL_PACK, DEFAULT_ASOUL_STYLES } from '../../src/utils/presetConfig';
 import { clearPersistedStyles, loadPersistedStyles } from '../../src/utils/stylePersistence';
 import * as emptySeed from '../../src/utils/emptySeed';
@@ -69,10 +71,28 @@ beforeAll(() => {
 
 describe('桌面三栏工作台、JASSUB 实时预览同步与 FLOW-BILICLIP-003 集成测试', () => {
   let syncedAssHistory: string[] = [];
+  let revealedPaths: string[] = [];
+  let capturedMultiExportDirs: string[] = [];
+  let capturedClipOutputDirs: Array<string | undefined> = [];
+  let autoStartedRoomIds: number[] = [];
 
   beforeEach(() => {
     syncedAssHistory = [];
+    revealedPaths = [];
+    capturedMultiExportDirs = [];
+    capturedClipOutputDirs = [];
+    autoStartedRoomIds = [];
+    resetManuallyStoppedRooms();
     clearPersistedStyles();
+    useSettingsStore.setState({
+      customRecordingDir: '',
+      customExportDir: '',
+      recordingQualityQn: 10000,
+      defaultExportQuality: 18,
+      autoRecordOnLive: false,
+      autoRecordPollIntervalSec: 30,
+      settingsModalOpen: false,
+    });
     // 验证生产/纯净环境种子严格零测试数据，并在集成测试用例内显式注入夹具数据
     expect(emptySeed.INITIAL_LIVE_ROOMS.length).toBe(0);
     expect(emptySeed.INITIAL_CLIPS.length).toBe(0);
@@ -112,6 +132,121 @@ describe('桌面三栏工作台、JASSUB 实时预览同步与 FLOW-BILICLIP-003
       listEnrolledSpeakers: async () => [],
       detectHardwareEncoder: async () => 'h264_nvenc',
       pickDirectory: async () => 'E:\\LiveRecords',
+      revealInExplorer: async (path: string) => {
+        revealedPaths.push(path);
+      },
+      refreshLiveRoomsStatus: async () =>
+        useWorkspaceStore.getState().liveRooms.map((r) =>
+          r.roomId === 7777 ? { ...r, status: 'live', recordingTaskId: null } : r,
+        ),
+      startRecording: async (req) => {
+        autoStartedRoomIds.push(req.roomId);
+        return {
+          roomId: req.roomId,
+          anchorName: `集成测试主播 #${req.roomId}`,
+          title: '自动开播录制中',
+          status: 'recording',
+          bitrateKbps: 6500,
+          durationSec: 12,
+          repairedTimestampCount: 0,
+          segmentCount: 1,
+          timeshiftHlsUrl: `http://127.0.0.1:18420/hls/${req.roomId}/index.m3u8`,
+          recordingTaskId: `auto-rec-${req.roomId}`,
+          saveDir: req.outputDir ?? `biliclip-recordings/recordings/${req.roomId}`,
+          flvPath: `${req.outputDir ?? `biliclip-recordings/recordings/${req.roomId}`}/auto_${req.roomId}.flv`,
+          danmakuDensity: [],
+        };
+      },
+      exportLosslessClip: async (req) => {
+        capturedClipOutputDirs.push(req.outputDir);
+        const baseDir = req.outputDir?.trim() || 'biliclip-recordings/clips';
+        return {
+          clip: {
+            clipId: `clip-${Date.now()}-${capturedClipOutputDirs.length}`,
+            title: req.title,
+            roomId: req.roomId,
+            videoPath: `${baseDir}\\${req.title}.mp4`,
+            streamUrl: '',
+            durationSec: Math.max(0.5, req.endSec - req.startSec),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            hasSubtitles: false,
+            danmakuXmlPath: null,
+            createdAt: new Date().toISOString(),
+          },
+          ffmpegCommandPreview: `ffmpeg -i "${req.inputPath}"`,
+        };
+      },
+      exportMultiVariantVideo: async (req) => {
+        capturedMultiExportDirs.push(req.outputDir);
+        const baseDir = req.outputDir || 'biliclip-recordings/clips';
+        return {
+          outcomes: req.variants.map((v) => ({
+            variantId: v.variantId,
+            label: v.label,
+            outputVideoPath: `${baseDir}\\${req.baseName}_${v.label}.mp4`,
+            encoderUsed:
+              !v.includeSubtitles && !v.includeDanmaku && !v.includeSc ? 'copy' : 'h264_nvenc',
+            fileSizeBytes: 204800,
+            elapsedMs: 50,
+          })),
+          totalElapsedMs: req.variants.length * 50,
+        };
+      },
+      registerLocalVideo: async (videoPath: string) => ({
+        streamUrl: 'http://127.0.0.1:18420/media/local-mock',
+        title: videoPath.split(/[/\\]/).pop()?.replace(/\.[^.]+$/, '') ?? '本地视频',
+        videoPath,
+        danmakuXmlPath: `${videoPath.replace(/\.[^.]+$/, '')}_danmaku.xml`,
+        danmakuCount: 128,
+        superChatCount: 4,
+      }),
+      inspectDanmakuXml: async (xmlPath: string) => ({
+        xmlPath,
+        danmakuCount: 128,
+        superChatCount: 4,
+        giftCount: 10,
+        guardCount: 1,
+      }),
+      loadDanmakuXmlEvents: async (xmlPath: string) => ({
+        xmlPath,
+        danmaku: [
+          {
+            offsetSec: 1.0,
+            timestamp: 1733558401,
+            uid: 10086,
+            userName: '奶淇琳A',
+            color: 16777215,
+            text: '实时画布预览弹幕!',
+          },
+        ],
+        superChats: [
+          {
+            offsetSec: 0.5,
+            timestamp: 1733558401,
+            uid: 202601,
+            userName: '超级奶淇琳',
+            priceCny: 100,
+            durationSec: 60,
+            backgroundColor: '#E2B52B',
+            message: '实时画布预览SC卡片',
+          },
+        ],
+      }),
+      getBiliAuthStatus: async () => ({
+        loggedIn: true,
+        uid: 9527,
+        uname: '测试账号',
+        vipStatus: 1,
+      }),
+      checkBiliCookieValid: async () => ({
+        valid: true,
+        expired: false,
+        message: 'Cookie 有效，登录正常（测试账号）',
+        checkedAt: '2026-12-10 21:10:00',
+        auth: { loggedIn: true, uid: 9527, uname: '测试账号', vipStatus: 1 },
+      }),
       getRoomLiveEvents: async (roomId: number) => ({
         roomId,
         danmakuXmlPath: `E:\\LiveRecords\\乃琳Queen_danmaku.xml`,
@@ -449,7 +584,7 @@ describe('桌面三栏工作台、JASSUB 实时预览同步与 FLOW-BILICLIP-003
           expect(latestClip?.title).toContain('集成测试主播 #7777');
           const latestClipId = latestClip?.clipId ?? '';
 
-          // 验证独立的全局设置弹窗：配置公共录播目录并同步更新
+          // 验证独立的全局设置弹窗：配置公共录播目录、默认导出视频目录与自动检测开播录制开关
           fireEvent.click(screen.getByTestId('open-settings-btn'));
           await waitFor(() => {
             expect(screen.getByTestId('studio-settings-modal')).toBeDefined();
@@ -459,9 +594,28 @@ describe('桌面三栏工作台、JASSUB 实时预览同步与 FLOW-BILICLIP-003
             const input = screen.getByTestId('recording-dir-input') as HTMLInputElement;
             expect(input.value).toBe('E:\\LiveRecords');
           });
+          fireEvent.change(screen.getByTestId('settings-export-dir-input'), {
+            target: { value: 'E:\\CustomExports' },
+          });
+          expect(useSettingsStore.getState().customExportDir).toBe('E:\\CustomExports');
+          // 验证开启「自动检测直播开启并录制」后，后台自动检测房间 7777 开播并触发录制
+          fireEvent.click(screen.getByTestId('auto-record-switch'));
+          await waitFor(() => {
+            expect(useSettingsStore.getState().autoRecordOnLive).toBe(true);
+            expect(autoStartedRoomIds).toContain(7777);
+          });
+          fireEvent.click(screen.getByTestId('auto-record-switch'));
           fireEvent.click(screen.getByTestId('close-settings-btn'));
 
-          // 验证实时弹幕/SC 面板切换展示与切片列表删除功能
+          // 验证在设置自定义导出目录后，执行无损切片确实落入 E:\CustomExports
+          fireEvent.click(screen.getByTestId('live-export-lossless-btn'));
+          await waitFor(() => {
+            expect(capturedClipOutputDirs).toContain('E:\\CustomExports');
+          });
+          const customClip = useWorkspaceStore.getState().clips[0];
+          expect(customClip?.videoPath).toContain('E:\\CustomExports');
+
+          // 验证实时弹幕/SC 面板切换展示与切片列表删除、资源管理器打开功能
           fireEvent.click(screen.getByTestId('live-events-tab-btn'));
           await waitFor(() => {
             expect(screen.getByTestId('live-events-panel')).toBeDefined();
@@ -472,6 +626,8 @@ describe('桌面三栏工作台、JASSUB 实时预览同步与 FLOW-BILICLIP-003
           await waitFor(() => {
             expect(screen.getByTestId(`send-to-subtitle-${latestClipId}`)).toBeDefined();
           });
+          fireEvent.click(screen.getByTestId(`open-clip-explorer-btn-${latestClipId}`));
+          expect(revealedPaths).toContain(latestClip?.videoPath);
           const deletableClip = useWorkspaceStore
             .getState()
             .clips.find((c) => c.roomId !== null && c.clipId !== latestClipId);
@@ -481,6 +637,18 @@ describe('桌面三栏工作台、JASSUB 实时预览同步与 FLOW-BILICLIP-003
             expect(
               useWorkspaceStore.getState().clips.some((c) => c.clipId === deletableClip?.clipId),
             ).toBe(false);
+          });
+
+          // 验证直播画面左上角状态角标可一键关闭与恢复
+          expect(screen.getByTestId('live-hud-overlay')).toBeDefined();
+          fireEvent.click(screen.getByTestId('hide-live-hud-btn'));
+          await waitFor(() => {
+            expect(screen.queryByTestId('live-hud-overlay')).toBeNull();
+            expect(screen.getByTestId('show-live-hud-btn')).toBeDefined();
+          });
+          fireEvent.click(screen.getByTestId('show-live-hud-btn'));
+          await waitFor(() => {
+            expect(screen.getByTestId('live-hud-overlay')).toBeDefined();
           });
 
           // 验证直播间卡片支持删除操作
@@ -508,7 +676,80 @@ describe('桌面三栏工作台、JASSUB 实时预览同步与 FLOW-BILICLIP-003
             expect(
               useWorkspaceStore.getState().clips.some((c) => c.title === '那可是金币哎' && c.roomId === null),
             ).toBe(true);
+            expect(screen.getByTestId('stage-danmaku-badge').textContent).toContain('128');
+            expect(screen.getByTestId('stage-danmaku-badge').textContent).toContain('SC 4');
           });
+
+          // 验证字幕工作台 I / O 快捷键同步更新区间裁剪入出点
+          act(() => {
+            usePlaybackStore.getState().setCurrentTime(4.0);
+          });
+          fireEvent.keyDown(window, { code: 'KeyI', key: 'i' });
+          await waitFor(() => {
+            expect(screen.getByTestId('stage-export-lossless-btn')).toBeDefined();
+            expect(usePlaybackStore.getState().markInSec).toBeCloseTo(4.0, 1);
+          });
+          act(() => {
+            usePlaybackStore.getState().setCurrentTime(12.0);
+          });
+          fireEvent.keyDown(window, { code: 'KeyO', key: 'o' });
+          await waitFor(() => {
+            expect(usePlaybackStore.getState().markOutSec).toBeCloseTo(12.0, 1);
+          });
+
+          // 验证字幕工作台画布弹幕 & SC 预览渲染开关（限定在 VideoStage 内，避免与后台保活的直播台播控条冲突）
+          const videoStageEl = screen.getByTestId('video-stage');
+          act(() => {
+            usePlaybackStore.getState().setCurrentTime(3.0);
+          });
+          fireEvent.click(within(videoStageEl).getByTestId('toggle-preview-danmaku-btn'));
+          fireEvent.click(within(videoStageEl).getByTestId('toggle-preview-sc-btn'));
+          await waitFor(() => {
+            const overlay = within(videoStageEl).getByTestId('danmaku-sc-preview-overlay');
+            expect(overlay.textContent).toContain('实时画布预览弹幕!');
+            expect(overlay.textContent).toContain('实时画布预览SC卡片');
+          });
+
+          // 验证统一播控快进 +5s
+          fireEvent.click(within(videoStageEl).getByTestId('player-forward-btn'));
+          expect(usePlaybackStore.getState().currentTimeSec).toBeGreaterThanOrEqual(7.9);
+
+          // 验证 B 站登录态 Cookie 过期检测按钮
+          fireEvent.click(screen.getByTestId('bili-login-btn'));
+          await waitFor(() => {
+            expect(screen.getByTestId('check-bili-cookie-btn')).toBeDefined();
+          });
+          fireEvent.click(screen.getByTestId('check-bili-cookie-btn'));
+          await waitFor(() => {
+            expect(screen.getByTestId('bili-cookie-check-alert').textContent).toContain('Cookie 有效');
+          });
+          fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' });
+
+          // 验证多方案批量压制导出弹窗（自动继承持久化导出目录 E:\CustomExports，并支持结果一键在资源管理器打开）
+          fireEvent.click(screen.getByTestId('burn-in-export-btn'));
+          await waitFor(() => {
+            expect(screen.getByTestId('export-variants-modal')).toBeDefined();
+            const outInput = screen.getByTestId('export-output-dir-input') as HTMLInputElement;
+            expect(outInput.value).toBe('E:\\CustomExports');
+          });
+          fireEvent.click(screen.getByTestId('export-variant-pure_video'));
+          fireEvent.click(screen.getByTestId('confirm-multi-export-btn'));
+          await waitFor(() => {
+            const list = screen.getByTestId('export-outcomes-list');
+            expect(list.textContent).toContain('纯视频无损版');
+            expect(list.textContent).toContain('弹幕+SC+字幕全量版');
+            expect(list.textContent).toContain('E:\\CustomExports');
+            expect(capturedMultiExportDirs).toContain('E:\\CustomExports');
+          });
+          fireEvent.click(screen.getByTestId('open-export-explorer-btn-pure_video'));
+          expect(revealedPaths.some((p) => p.includes('E:\\CustomExports') && p.includes('纯视频无损版'))).toBe(true);
+          fireEvent.click(screen.getByTestId('close-export-variants-btn'));
+
+          // 验证字幕工作台左侧素材列表也支持直接在资源管理器打开切片
+          const firstSidebarClip = useWorkspaceStore.getState().clips[0];
+          expect(firstSidebarClip).toBeDefined();
+          fireEvent.click(screen.getByTestId(`sidebar-open-clip-explorer-btn-${firstSidebarClip?.clipId ?? ''}`));
+          expect(revealedPaths).toContain(firstSidebarClip?.videoPath);
 
           // 4. 验证全局 AI 生成互斥锁：任意视频生成中时，所有视频的生成按钮均禁用且显示「AI字幕生成中...」
           act(() => {
@@ -549,4 +790,56 @@ describe('桌面三栏工作台、JASSUB 实时预览同步与 FLOW-BILICLIP-003
       },
     }),
   );
+
+  it('冷启动时已开启自动检测录播：即便前端 liveRooms 尚未加载完成，刚打开软件也立即执行首次开播检测并自动录制', async () => {
+    const bootStartedRooms: number[] = [];
+    let refreshCallCount = 0;
+
+    // 模拟刚打开软件：前端 liveRooms 初始为空，但用户此前已持久化开启「自动检测直播开启并录制」
+    useWorkspaceStore.setState({ liveRooms: [], activeRoomId: null });
+    useSettingsStore.setState({ autoRecordOnLive: true, autoRecordPollIntervalSec: 60 });
+
+    const backendBootRoom = {
+      roomId: 22625027,
+      anchorName: '乃琳Queen',
+      title: '冷启动开播测试',
+      status: 'live' as const,
+      bitrateKbps: 0,
+      durationSec: 0,
+      repairedTimestampCount: 0,
+      segmentCount: 0,
+      timeshiftHlsUrl: null,
+      recordingTaskId: null,
+      saveDir: 'E:\\LiveRecords\\乃琳Queen-22625027',
+      flvPath: null,
+      danmakuDensity: [],
+    };
+
+    setTauriApiClient({
+      listLiveRooms: async () => [backendBootRoom],
+      refreshLiveRoomsStatus: async () => {
+        refreshCallCount += 1;
+        return [backendBootRoom];
+      },
+      startRecording: async (req) => {
+        bootStartedRooms.push(req.roomId);
+        return {
+          ...backendBootRoom,
+          roomId: req.roomId,
+          status: 'recording',
+          recordingTaskId: `boot-rec-${req.roomId}`,
+          timeshiftHlsUrl: `http://127.0.0.1:18420/hls/${req.roomId}/index.m3u8`,
+        };
+      },
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(refreshCallCount).toBeGreaterThanOrEqual(1);
+      expect(bootStartedRooms).toContain(22625027);
+      const room = useWorkspaceStore.getState().liveRooms.find((r) => r.roomId === 22625027);
+      expect(room?.status).toBe('recording');
+    });
+  });
 });

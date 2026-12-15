@@ -3,15 +3,26 @@ import { Activity, Scissors } from 'lucide-react';
 import type { DanmakuDensityPoint } from '../types/project';
 import { STUDIO_TOKENS } from '../theme/antdTheme';
 
-/** 自由切片控制面板 Props。 */
-export interface LiveClipControlsProps {
-  danmakuDensity: DanmakuDensityPoint[];
+/** 抽象复用的区间无损裁剪控制条 Props（直播监控台与字幕工作台共用）。 */
+export interface ClipRangeBarProps {
+  /** 可选弹幕高能密度曲线（直播台展示，字幕工作台可省略）。 */
+  danmakuDensity?: DanmakuDensityPoint[];
+  /** 当前播放画面时间（秒）。 */
   currentTimeSec: number;
+  /** 进度范围上限（秒）。 */
   sliderMax: number;
+  /** 裁剪入点（秒）。 */
   clipInSec: number;
+  /** 裁剪出点（秒）。 */
   clipOutSec: number;
+  /** 自定义切片标题。 */
   clipTitle: string;
+  /** 是否正在执行 FFmpeg 无损切片。 */
   clipping: boolean;
+  /** 紧凑模式（用于字幕工作台内嵌裁剪栏）。 */
+  compact?: boolean;
+  /** 切片按钮自定义 testId。 */
+  exportBtnTestId?: string;
   onSeek: (sec: number) => void;
   onChangeRange: (inSec: number, outSec: number) => void;
   onChangeTitle: (title: string) => void;
@@ -21,8 +32,8 @@ export interface LiveClipControlsProps {
   onExportClip: () => void;
 }
 
-/** 直播时移自由切片控制区：弹幕高能曲线跳转 + 双滑块自由区间 + 精确入出点数字框。 */
-export function LiveClipControls({
+/** 抽象复用的无损区间裁剪组件：支持双滑块选区、精确入出点、I/O 设为当前、弹幕热力跳转与自动带弹幕/SC 裁切。 */
+export function ClipRangeBar({
   danmakuDensity,
   currentTimeSec,
   sliderMax,
@@ -30,6 +41,8 @@ export function LiveClipControls({
   clipOutSec,
   clipTitle,
   clipping,
+  compact = false,
+  exportBtnTestId = 'live-export-lossless-btn',
   onSeek,
   onChangeRange,
   onChangeTitle,
@@ -37,11 +50,11 @@ export function LiveClipControls({
   onMarkOutCurrent,
   onSelectRecent15s,
   onExportClip,
-}: LiveClipControlsProps): JSX.Element {
+}: ClipRangeBarProps): JSX.Element {
   return (
     <div
       style={{
-        padding: '8px 10px',
+        padding: compact ? '6px 10px' : '8px 10px',
         borderRadius: 8,
         backgroundColor: STUDIO_TOKENS.bgPanel,
         borderStyle: 'solid',
@@ -49,55 +62,59 @@ export function LiveClipControls({
         borderColor: STUDIO_TOKENS.borderSubtle,
         display: 'flex',
         flexDirection: 'column',
-        gap: 6,
+        gap: compact ? 4 : 6,
         flexShrink: 0,
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11 }}>
         <span style={{ color: STUDIO_TOKENS.textSecondary, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
           <Activity size={12} color={STUDIO_TOKENS.brandCyan} />
-          自由拖动入/出点区间切片（点击柱条可跳转回看）
+          {compact
+            ? '无损区间切片（存在伴随弹幕/SC XML 时将自动同步裁切带入）'
+            : '自由拖动入/出点区间切片（点击柱条可跳转回看，自动同步裁切弹幕/SC）'}
         </span>
         <span className="bc-tabular" style={{ color: STUDIO_TOKENS.brandCyan }}>
-          画面 {currentTimeSec.toFixed(1)}s / 已缓冲 {sliderMax.toFixed(1)}s · 选区{' '}
-          {(clipOutSec - clipInSec).toFixed(1)}s
+          画面 {currentTimeSec.toFixed(1)}s / 总长 {sliderMax.toFixed(1)}s · 选区{' '}
+          {Math.max(0, clipOutSec - clipInSec).toFixed(1)}s
         </span>
       </div>
 
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'flex-end',
-          gap: 3,
-          height: 32,
-          padding: '3px 6px',
-          borderRadius: 6,
-          backgroundColor: STUDIO_TOKENS.bgStage,
-        }}
-      >
-        {danmakuDensity.map((pt) => (
-          <div
-            key={pt.offsetSec}
-            title={`点击跳转至 ${pt.offsetSec}s（${pt.count} 条弹幕）`}
-            onClick={() => onSeek(pt.offsetSec)}
-            style={{
-              flex: 1,
-              height: `${Math.max(14, Math.round(pt.intensity * 100))}%`,
-              borderRadius: 2,
-              cursor: 'pointer',
-              backgroundColor: pt.intensity > 0.75 ? STUDIO_TOKENS.brandPink : STUDIO_TOKENS.brandCyan,
-              opacity: 0.85,
-            }}
-          />
-        ))}
-      </div>
+      {!compact && danmakuDensity && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'flex-end',
+            gap: 3,
+            height: 32,
+            padding: '3px 6px',
+            borderRadius: 6,
+            backgroundColor: STUDIO_TOKENS.bgStage,
+          }}
+        >
+          {danmakuDensity.map((pt) => (
+            <div
+              key={pt.offsetSec}
+              title={`点击跳转至 ${pt.offsetSec}s（${pt.count} 条弹幕）`}
+              onClick={() => onSeek(pt.offsetSec)}
+              style={{
+                flex: 1,
+                height: `${Math.max(14, Math.round(pt.intensity * 100))}%`,
+                borderRadius: 2,
+                cursor: 'pointer',
+                backgroundColor: pt.intensity > 0.75 ? STUDIO_TOKENS.brandPink : STUDIO_TOKENS.brandCyan,
+                opacity: 0.85,
+              }}
+            />
+          ))}
+        </div>
+      )}
 
       <Slider
         range
         min={0}
         max={sliderMax}
         step={0.1}
-        style={{ margin: '4px 6px' }}
+        style={{ margin: compact ? '2px 6px' : '4px 6px' }}
         value={[clipInSec, clipOutSec]}
         onChange={(vals) => {
           const [inV, outV] = vals;
@@ -117,7 +134,7 @@ export function LiveClipControls({
             step={0.5}
             value={clipInSec}
             onChange={(v) => onChangeRange(Number(v ?? 0), clipOutSec)}
-            style={{ width: 72 }}
+            style={{ width: 70 }}
             data-testid="clip-in-input"
           />
           <span style={{ fontSize: 11, color: STUDIO_TOKENS.textSecondary }}>出点</span>
@@ -128,24 +145,16 @@ export function LiveClipControls({
             step={0.5}
             value={clipOutSec}
             onChange={(v) => onChangeRange(clipInSec, Number(v ?? clipInSec + 1))}
-            style={{ width: 72 }}
+            style={{ width: 70 }}
             data-testid="clip-out-input"
           />
           <Tooltip title="快捷键 I：将入点设为当前播放画面时间">
-            <Button
-              size="small"
-              data-testid="live-mark-in-current-btn"
-              onClick={onMarkInCurrent}
-            >
+            <Button size="small" data-testid="live-mark-in-current-btn" onClick={onMarkInCurrent}>
               入点=当前 (I)
             </Button>
           </Tooltip>
           <Tooltip title="快捷键 O：将出点设为当前播放画面时间">
-            <Button
-              size="small"
-              data-testid="live-mark-out-current-btn"
-              onClick={onMarkOutCurrent}
-            >
+            <Button size="small" data-testid="live-mark-out-current-btn" onClick={onMarkOutCurrent}>
               出点=当前 (O)
             </Button>
           </Tooltip>
@@ -157,7 +166,7 @@ export function LiveClipControls({
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <Input
             size="small"
-            style={{ width: 170 }}
+            style={{ width: compact ? 140 : 170 }}
             placeholder="切片命名（留空自动命名）"
             value={clipTitle}
             onChange={(e) => onChangeTitle(e.target.value)}
@@ -168,7 +177,7 @@ export function LiveClipControls({
             icon={<Scissors size={12} />}
             loading={clipping}
             onClick={onExportClip}
-            data-testid="live-export-lossless-btn"
+            data-testid={exportBtnTestId}
           >
             秒级无损切片 (-c copy)
           </Button>

@@ -51,7 +51,7 @@ export function SubtitleClipsSidebar(): JSX.Element {
         height: 1080,
         fps: 60,
         hasSubtitles: false,
-        danmakuXmlPath: null,
+        danmakuXmlPath: reg.danmakuXmlPath ?? null,
         createdAt: new Date().toISOString(),
       };
       addClip(newClip);
@@ -62,7 +62,10 @@ export function SubtitleClipsSidebar(): JSX.Element {
       if (isFlvLike) {
         message.destroy('remux-local');
       }
-      message.success(`已导入本地视频：${reg.title}`);
+      const dmTip = reg.danmakuXmlPath
+        ? `（自动检测到 ${reg.danmakuCount ?? 0} 条弹幕 / ${reg.superChatCount ?? 0} 条 SC）`
+        : '';
+      message.success(`已导入本地视频：${reg.title}${dmTip}`);
     } catch (err) {
       if (isFlvLike) {
         message.destroy('remux-local');
@@ -83,6 +86,12 @@ export function SubtitleClipsSidebar(): JSX.Element {
     }
   };
 
+  const handleRevealInExplorer = (videoPath: string): void => {
+    void getTauriApiClient()
+      .revealInExplorer(videoPath)
+      .catch((err) => message.error(`打开资源管理器失败：${formatIpcError(err)}`));
+  };
+
   const handleSelectClip = async (clip: (typeof clips)[number]): Promise<void> => {
     setActiveClip(clip.clipId);
     usePlaybackStore.getState().setPlaying(false);
@@ -93,9 +102,15 @@ export function SubtitleClipsSidebar(): JSX.Element {
       remuxedPathsRef.current.add(key);
       try {
         const reg = await getTauriApiClient().registerLocalVideo(clip.videoPath);
-        if (reg.streamUrl && reg.streamUrl !== clip.streamUrl) {
+        if (reg.streamUrl && (reg.streamUrl !== clip.streamUrl || (reg.danmakuXmlPath && !clip.danmakuXmlPath))) {
           const latest = useWorkspaceStore.getState().clips;
-          setClips(latest.map((c) => (c.clipId === clip.clipId ? { ...c, streamUrl: reg.streamUrl } : c)));
+          setClips(
+            latest.map((c) =>
+              c.clipId === clip.clipId
+                ? { ...c, streamUrl: reg.streamUrl, danmakuXmlPath: c.danmakuXmlPath ?? reg.danmakuXmlPath ?? null }
+                : c,
+            ),
+          );
         }
       } catch (err) {
         console.warn('本地录播预览转封装刷新失败:', err);
@@ -216,17 +231,7 @@ export function SubtitleClipsSidebar(): JSX.Element {
         </div>
       </div>
 
-      <div
-        style={{
-          flex: 1,
-          minHeight: 0,
-          overflowY: 'auto',
-          padding: 10,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 6,
-        }}
-      >
+      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
         {clips.length === 0 && (
           <div style={{ padding: '20px 10px', textAlign: 'center', fontSize: 11, color: STUDIO_TOKENS.textSecondary, lineHeight: 1.6 }}>
             暂无视频素材，点击上方「选择本地视频」导入或前往「直播监控切片台」切出片段。
@@ -242,10 +247,20 @@ export function SubtitleClipsSidebar(): JSX.Element {
               onClick={() => void handleSelectClip(clip)}
               style={{ padding: '8px 10px', borderRadius: 6, backgroundColor: active ? STUDIO_TOKENS.bgElevated : STUDIO_TOKENS.bgContainer, borderStyle: 'solid', borderWidth: 1, borderColor: active ? STUDIO_TOKENS.brandPink : STUDIO_TOKENS.borderSubtle, cursor: 'pointer' }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginBottom: 4 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 2, marginBottom: 4 }}>
                 <div style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }} title={clip.title}>
                   {clip.title}
                 </div>
+                <Tooltip title="在资源管理器中打开切片">
+                  <Button
+                    size="small"
+                    type="text"
+                    icon={<FolderOpen size={11} />}
+                    data-testid={`sidebar-open-clip-explorer-btn-${clip.clipId}`}
+                    onClick={(e) => { e.stopPropagation(); handleRevealInExplorer(clip.videoPath); }}
+                    style={{ width: 20, height: 20, padding: 0, flexShrink: 0 }}
+                  />
+                </Tooltip>
                 <Tooltip title="删除素材">
                   <Button
                     size="small"
@@ -253,10 +268,7 @@ export function SubtitleClipsSidebar(): JSX.Element {
                     danger
                     icon={<Trash2 size={11} />}
                     data-testid={`sidebar-delete-clip-btn-${clip.clipId}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void handleDeleteClip(clip.clipId, clip.title);
-                    }}
+                    onClick={(e) => { e.stopPropagation(); void handleDeleteClip(clip.clipId, clip.title); }}
                     style={{ width: 20, height: 20, padding: 0, flexShrink: 0 }}
                   />
                 </Tooltip>
@@ -265,6 +277,11 @@ export function SubtitleClipsSidebar(): JSX.Element {
                 <Tag color={isFromLive ? 'magenta' : 'blue'} style={{ margin: 0, fontSize: 10, lineHeight: '16px' }}>
                   {isFromLive ? '直播切片' : '本地视频'}
                 </Tag>
+                {clip.danmakuXmlPath && (
+                  <Tag color="purple" style={{ margin: 0, fontSize: 10, lineHeight: '16px' }}>
+                    弹幕/SC
+                  </Tag>
+                )}
                 <span className="bc-tabular" style={{ fontSize: 10, color: STUDIO_TOKENS.textSecondary }}>
                   {clip.durationSec.toFixed(1)}s
                 </span>

@@ -134,9 +134,9 @@ impl DanmakuRecorder {
         self.items.is_empty()
     }
 
-    /// 导出供前端实时面板展示的弹幕与 SC 快照（最近 150 条弹幕 + 全量 SC 与上舰）。
+    /// 导出供前端实时面板与画布叠加预览展示的弹幕与 SC 快照（最近 400 条弹幕 + 全量 SC 与上舰）。
     pub fn snapshot(&self) -> LiveEventsSnapshot {
-        let recent_start = self.danmaku_entries.len().saturating_sub(150);
+        let recent_start = self.danmaku_entries.len().saturating_sub(400);
         LiveEventsSnapshot {
             room_id: self.room_id,
             danmaku_xml_path: self.xml_path.clone(),

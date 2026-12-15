@@ -42,6 +42,8 @@ export interface TimeshiftClipRequest {
   endSec: number;
   /** 自定义输出切片标题。 */
   title: string;
+  /** 可选自定义输出目录（留空时保存至默认 `clips` 目录）。 */
+  outputDir?: string;
 }
 
 /** 无损粗剪导出结果。 */
@@ -172,7 +174,21 @@ export interface BiliQrPollResult {
   auth: BiliAuthStatus | null;
 }
 
-/** 注册到本地流媒体服务的本地视频信息（支持 `<video>` 流畅 Seek 预览）。 */
+/** B 站当前登录 Cookie 在线有效性检测结果。 */
+export interface BiliCookieCheckResult {
+  /** Cookie 是否仍然有效。 */
+  valid: boolean;
+  /** 是否明确检测到已过期/失效。 */
+  expired: boolean;
+  /** 检测结果说明文本。 */
+  message: string;
+  /** 检测时间戳字符串。 */
+  checkedAt: string;
+  /** B 站接口返回的最新登录态信息。 */
+  auth: BiliAuthStatus;
+}
+
+/** 注册到本地流媒体服务的本地视频信息（支持 `<video>` 流畅 Seek 预览并自动探测伴随弹幕/SC XML）。 */
 export interface RegisteredLocalMedia {
   /** 本地 HTTP Range 播放地址（`http://127.0.0.1:18420/media/<token>`）。 */
   streamUrl: string;
@@ -180,6 +196,98 @@ export interface RegisteredLocalMedia {
   title: string;
   /** 原始本地视频磁盘路径。 */
   videoPath: string;
+  /** 自动探测到的伴随弹幕/SC XML 路径（兼容 BiliClip Studio 与 BililiveRecorder）。 */
+  danmakuXmlPath?: string | null;
+  /** 探测到的弹幕总数。 */
+  danmakuCount?: number;
+  /** 探测到的醒目留言 (SC) 总数。 */
+  superChatCount?: number;
+}
+
+/** 单个弹幕/SC XML 文件的统计摘要。 */
+export interface DanmakuXmlSummary {
+  /** XML 文件路径。 */
+  xmlPath: string;
+  /** 弹幕总数。 */
+  danmakuCount: number;
+  /** 醒目留言 (SC) 总数。 */
+  superChatCount: number;
+  /** 付费礼物总数。 */
+  giftCount: number;
+  /** 大航海总数。 */
+  guardCount: number;
+}
+
+/** 供画布实时渲染预览使用的弹幕与 SC 全量事件数据。 */
+export interface DanmakuOverlayData {
+  /** XML 文件路径。 */
+  xmlPath: string;
+  /** 弹幕列表。 */
+  danmaku: LiveDanmakuEntry[];
+  /** 醒目留言 (SC) 列表。 */
+  superChats: LiveSuperChatEntry[];
+}
+
+/** 多方案批量导出中的单个成片变体配置。 */
+export interface ExportVariantSpec {
+  /** 变体唯一 ID（如 `pure_video`、`subtitles_only`、`danmaku_subtitles`、`sc_subtitles`、`full_all`）。 */
+  variantId: string;
+  /** 输出文件名后缀与展示标签（如 `纯视频`、`带弹幕`、`带SC`）。 */
+  label: string;
+  /** 是否压制语音字幕（ASS）。 */
+  includeSubtitles: boolean;
+  /** 是否压制 B 站滚动/顶部弹幕层。 */
+  includeDanmaku: boolean;
+  /** 是否压制醒目留言 (SC) 卡片层。 */
+  includeSc: boolean;
+}
+
+/** 一次勾选多种方案同时批量导出视频的请求参数。 */
+export interface MultiVariantExportRequest {
+  /** 输入视频路径。 */
+  inputVideoPath: string;
+  /** 成片输出目录（为空时使用默认切片目录）。 */
+  outputDir: string;
+  /** 输出文件基础名称（不含扩展名）。 */
+  baseName: string;
+  /** 语音字幕标准 ASS v4+ 文本。 */
+  assContent: string;
+  /** 可选伴随弹幕/SC XML 路径。 */
+  danmakuXmlPath?: string | null;
+  /** 视频宽度（ASS PlayResX）。 */
+  videoWidth: number;
+  /** 视频高度（ASS PlayResY）。 */
+  videoHeight: number;
+  /** 首选硬件编码器。 */
+  preferredEncoder?: HardwareEncoder;
+  /** 恒定质量值（CQ/CRF）。 */
+  quality?: number;
+  /** 要同时生成的方案列表。 */
+  variants: ExportVariantSpec[];
+}
+
+/** 单个导出方案的完成结果。 */
+export interface ExportVariantOutcome {
+  /** 变体唯一 ID。 */
+  variantId: string;
+  /** 方案中文标签。 */
+  label: string;
+  /** 输出成片绝对路径。 */
+  outputVideoPath: string;
+  /** 实际编码方式（`copy` 或硬件/软件编码器）。 */
+  encoderUsed: string;
+  /** 文件大小（字节）。 */
+  fileSizeBytes: number;
+  /** 该方案耗时（毫秒）。 */
+  elapsedMs: number;
+}
+
+/** 多方案批量导出汇总结果。 */
+export interface MultiVariantExportResult {
+  /** 各方案导出结果列表。 */
+  outcomes: ExportVariantOutcome[];
+  /** 总耗时（毫秒）。 */
+  totalElapsedMs: number;
 }
 
 /** 应用内可下载的 AI 语音识别与声纹模型资产状态。 */
@@ -308,6 +416,8 @@ export interface TauriApiClient {
   detectHardwareEncoder: () => Promise<HardwareEncoder>;
   /** 查询已订阅的直播间列表与实时状态。 */
   listLiveRooms: () => Promise<LiveRoomCard[]>;
+  /** 主动轮询 B 站接口刷新所有已订阅非录制直播间的实时开播状态（供自动检测开播录制使用）。 */
+  refreshLiveRoomsStatus: () => Promise<LiveRoomCard[]>;
   /** 订阅并添加 B 站直播间。 */
   subscribeLiveRoom: (roomId: number) => Promise<LiveRoomCard>;
   /** 删除已订阅的直播间（若正在录制将自动停止并同步持久化）。 */
@@ -352,6 +462,8 @@ export interface TauriApiClient {
   loginBiliCookie: (cookie: string) => Promise<BiliAuthStatus>;
   /** 退出 B 站账号登录并清除本地 Cookie。 */
   logoutBili: () => Promise<BiliAuthStatus>;
+  /** 主动联机检测当前已保存的 B 站 Cookie 是否过期或失效。 */
+  checkBiliCookieValid: () => Promise<BiliCookieCheckResult>;
   /** 查询 Python AI Sidecar 健康状态与显存占用。 */
   getAiWorkerHealth: () => Promise<AiWorkerHealth>;
   /** 列出所有可用声纹模型包（含内置 `preset_asoul`）。 */
@@ -368,6 +480,14 @@ export interface TauriApiClient {
   runAiSubtitlePipeline: (req: AiTranscribeRequest) => Promise<AiTranscribeResult>;
   /** 使用 FFmpeg 将 ASS 字幕硬压输出成片。 */
   exportBurnInVideo: (req: BurnInExportRequest) => Promise<BurnInExportResult>;
+  /** 读取并统计指定弹幕/SC XML 文件中的弹幕与 SC 数量。 */
+  inspectDanmakuXml: (xmlPath: string) => Promise<DanmakuXmlSummary>;
+  /** 读取指定弹幕/SC XML 文件全部条目，用于画布实时渲染预览。 */
+  loadDanmakuXmlEvents: (xmlPath: string) => Promise<DanmakuOverlayData>;
+  /** 一次勾选多种方案（纯视频 / 纯字幕 / 带弹幕 / 带 SC / 全量）同时批量导出成片。 */
+  exportMultiVariantVideo: (req: MultiVariantExportRequest) => Promise<MultiVariantExportResult>;
+  /** 在系统资源管理器（Explorer / Finder）中打开并定位选中指定切片或目录。 */
+  revealInExplorer: (path: string) => Promise<void>;
   /** 取消正在运行的长任务。 */
   cancelTask: (taskId: string) => Promise<void>;
   /** 订阅后端实时任务进度事件，返回取消订阅函数。 */

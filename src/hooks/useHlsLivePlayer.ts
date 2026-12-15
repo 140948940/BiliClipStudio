@@ -14,11 +14,14 @@ export interface HlsLivePlayerState {
   isPaused: boolean;
   isMuted: boolean;
   volume: number;
+  playbackRate: number;
   errorText: string | null;
   seekTo: (sec: number) => void;
+  seekRelative: (deltaSec: number) => void;
   togglePlay: () => void;
   toggleMute: () => void;
   setVolume: (vol: number) => void;
+  setPlaybackRate: (rate: number) => void;
 }
 
 function isJsdomEnvironment(): boolean {
@@ -43,7 +46,11 @@ export function useHlsLivePlayer(
   const [isPaused, setIsPaused] = useState(true);
   const [isMuted, setIsMuted] = useState(true);
   const [volume, setVolumeState] = useState(1);
+  const [playbackRate, setPlaybackRateState] = useState(1);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const mutedRef = useRef(true);
+  const volumeRef = useRef(1);
+  const playbackRateRef = useRef(1);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -135,6 +142,20 @@ export function useHlsLivePlayer(
       setPhase((prev) => (prev === 'error' ? prev : 'buffering'));
     };
 
+    const syncAudioState = (): void => {
+      mutedRef.current = video.muted;
+      volumeRef.current = video.volume;
+      setIsMuted(video.muted);
+      setVolumeState(video.volume);
+    };
+
+    // 切换直播间时先显式还原用户当前音频/倍速偏好，并双向监听原生 volumechange 保证按钮与实际声音 100% 同步
+    video.muted = mutedRef.current;
+    video.volume = volumeRef.current;
+    video.playbackRate = playbackRateRef.current;
+    setIsMuted(video.muted);
+    setVolumeState(video.volume);
+
     video.addEventListener('timeupdate', syncVideoMetrics);
     video.addEventListener('durationchange', syncVideoMetrics);
     video.addEventListener('progress', syncVideoMetrics);
@@ -145,6 +166,7 @@ export function useHlsLivePlayer(
     video.addEventListener('seeking', handleSeeking);
     video.addEventListener('seeked', handleSeeked);
     video.addEventListener('waiting', handleWaiting);
+    video.addEventListener('volumechange', syncAudioState);
 
     const attachHlsStream = (): void => {
       if (cancelled || !video) {
@@ -179,10 +201,18 @@ export function useHlsLivePlayer(
             return;
           }
           initialAutoPlayDone = true;
-          video.muted = true;
-          setIsMuted(true);
-          void video.play().catch((err: unknown) => {
-            setErrorText(`浏览器阻止自动播放，请点击画面播放按钮：${String(err)}`);
+          video.muted = mutedRef.current;
+          video.volume = volumeRef.current;
+          video.playbackRate = playbackRateRef.current;
+          setIsMuted(video.muted);
+          void video.play().catch(() => {
+            // 若浏览器策略禁止非静音自动播放，则自动静音并严格同步 UI 静音按钮状态
+            video.muted = true;
+            mutedRef.current = true;
+            setIsMuted(true);
+            void video.play().catch((err: unknown) => {
+              setErrorText(`浏览器阻止自动播放，请点击画面播放按钮：${String(err)}`);
+            });
           });
         });
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
@@ -215,10 +245,16 @@ export function useHlsLivePlayer(
         hls.attachMedia(video);
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
         video.src = hlsUrl;
-        video.muted = true;
-        setIsMuted(true);
-        void video.play().catch((err: unknown) => {
-          setErrorText(`自动播放受限：${String(err)}`);
+        video.muted = mutedRef.current;
+        video.volume = volumeRef.current;
+        setIsMuted(video.muted);
+        void video.play().catch(() => {
+          video.muted = true;
+          mutedRef.current = true;
+          setIsMuted(true);
+          void video.play().catch((err: unknown) => {
+            setErrorText(`自动播放受限：${String(err)}`);
+          });
         });
       } else {
         setPhase('error');
@@ -266,6 +302,7 @@ export function useHlsLivePlayer(
       video.removeEventListener('seeking', handleSeeking);
       video.removeEventListener('seeked', handleSeeked);
       video.removeEventListener('waiting', handleWaiting);
+      video.removeEventListener('volumechange', syncAudioState);
       if (hlsInstanceRef.current) {
         hlsInstanceRef.current.destroy();
         hlsInstanceRef.current = null;
@@ -286,6 +323,20 @@ export function useHlsLivePlayer(
       setCurrentTimeSec(clamped);
     },
     [videoRef],
+  );
+
+  const seekRelative = useCallback(
+    (deltaSec: number) => {
+      const video = videoRef.current;
+      if (!video) {
+        return;
+      }
+      const maxBuf = Math.max(bufferedDurationSec, video.currentTime, 0);
+      const next = Math.min(maxBuf, Math.max(0, video.currentTime + deltaSec));
+      video.currentTime = next;
+      setCurrentTimeSec(next);
+    },
+    [videoRef, bufferedDurationSec],
   );
 
   const togglePlay = useCallback(() => {
@@ -309,14 +360,17 @@ export function useHlsLivePlayer(
     if (!video) {
       return;
     }
-    video.muted = !video.muted;
-    setIsMuted(video.muted);
+    const nextMuted = !video.muted;
+    video.muted = nextMuted;
+    mutedRef.current = nextMuted;
+    setIsMuted(nextMuted);
   }, [videoRef]);
 
   const setVolume = useCallback(
     (vol: number) => {
       const video = videoRef.current;
       const clamped = Math.min(1, Math.max(0, vol));
+      volumeRef.current = clamped;
       setVolumeState(clamped);
       if (!video) {
         return;
@@ -324,7 +378,25 @@ export function useHlsLivePlayer(
       video.volume = clamped;
       if (clamped > 0 && video.muted) {
         video.muted = false;
+        mutedRef.current = false;
         setIsMuted(false);
+      } else if (clamped === 0 && !video.muted) {
+        video.muted = true;
+        mutedRef.current = true;
+        setIsMuted(true);
+      }
+    },
+    [videoRef],
+  );
+
+  const setPlaybackRate = useCallback(
+    (rate: number) => {
+      const clamped = Math.min(3, Math.max(0.25, rate));
+      playbackRateRef.current = clamped;
+      setPlaybackRateState(clamped);
+      const video = videoRef.current;
+      if (video) {
+        video.playbackRate = clamped;
       }
     },
     [videoRef],
@@ -339,10 +411,13 @@ export function useHlsLivePlayer(
     isPaused,
     isMuted,
     volume,
+    playbackRate,
     errorText,
     seekTo,
+    seekRelative,
     togglePlay,
     toggleMute,
     setVolume,
+    setPlaybackRate,
   };
 }

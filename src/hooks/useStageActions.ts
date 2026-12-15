@@ -1,6 +1,7 @@
 import { App as AntdApp } from 'antd';
 import { formatIpcError, getTauriApiClient } from '../services/tauriApi';
 import { usePlaybackStore } from '../stores/usePlaybackStore';
+import { useSettingsStore } from '../stores/useSettingsStore';
 import { useSubtitleStore } from '../stores/useSubtitleStore';
 import { useWorkspaceStore } from '../stores/useWorkspaceStore';
 import { parseAss } from '../utils/assSerializer';
@@ -32,12 +33,18 @@ export function useStageActions(assText: string) {
       error: null,
     });
     try {
+      const customExportDir = useSettingsStore
+        .getState()
+        .customExportDir.trim()
+        .replace(/^["']|["']$/g, '')
+        .replace(/[\\/]+$/, '');
       const res = await getTauriApiClient().exportLosslessClip({
         roomId: activeClip?.roomId ?? 0,
         inputPath: activeClip?.videoPath ?? 'live_buffer.flv',
         startSec,
         endSec,
         title: `无损切片_${Math.round(startSec)}s-${Math.round(endSec)}s`,
+        outputDir: customExportDir || undefined,
       });
       ws.addClip(res.clip);
       ws.setActiveTask(null);
@@ -104,12 +111,19 @@ export function useStageActions(assText: string) {
       error: null,
     });
     try {
+      const settings = useSettingsStore.getState();
+      const customExportDir = settings.customExportDir
+        .trim()
+        .replace(/^["']|["']$/g, '')
+        .replace(/[\\/]+$/, '');
+      const fileName = `${activeClip?.title ?? 'output'}_hardsub.mp4`;
+      const outputVideoPath = customExportDir ? `${customExportDir}/${fileName}` : fileName;
       const res = await getTauriApiClient().exportBurnInVideo({
         inputVideoPath: activeClip?.videoPath ?? 'clip.mp4',
         assContent: assText,
-        outputVideoPath: `${activeClip?.title ?? 'output'}_hardsub.mp4`,
+        outputVideoPath,
         preferredEncoder: ws.hardwareEncoder,
-        quality: 18,
+        quality: settings.defaultExportQuality,
       });
       ws.setActiveTask(null);
       message.success(`硬压成片完成（编码器：${res.encoderUsed}）`);

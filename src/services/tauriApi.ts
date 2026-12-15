@@ -6,14 +6,19 @@ import type {
   AiTranscribeRequest,
   AiTranscribeResult,
   BiliAuthStatus,
+  BiliCookieCheckResult,
   BiliQrCodeSession,
   BiliQrPollResult,
   BurnInExportRequest,
   BurnInExportResult,
+  DanmakuOverlayData,
+  DanmakuXmlSummary,
   DownloadModelRequest,
   EnrollSpeakerRequest,
   ImportModelPackRequest,
   LiveEventsSnapshot,
+  MultiVariantExportRequest,
+  MultiVariantExportResult,
   RegisteredLocalMedia,
   StartRecordingRequest,
   SystemFontItem,
@@ -111,6 +116,18 @@ const browserFallbackClient: TauriApiClient = {
     }
     try {
       return await fetchLocalJson<LiveRoomCard[]>(`${LOCAL_MEDIA_SERVER}/api/live/rooms`);
+    } catch {
+      return [];
+    }
+  },
+  refreshLiveRoomsStatus: async (): Promise<LiveRoomCard[]> => {
+    if (isJsdomEnv()) {
+      return [];
+    }
+    try {
+      return await fetchLocalJson<LiveRoomCard[]>(`${LOCAL_MEDIA_SERVER}/api/live/rooms/refresh`, {
+        method: 'POST',
+      });
     } catch {
       return [];
     }
@@ -239,12 +256,13 @@ const browserFallbackClient: TauriApiClient = {
   exportLosslessClip: async (req: TimeshiftClipRequest): Promise<TimeshiftClipResult> => {
     if (isJsdomEnv()) {
       const duration = Math.max(0.5, req.endSec - req.startSec);
+      const baseDir = req.outputDir?.trim().replace(/[\\/]+$/, '') || 'biliclip-recordings/clips';
       return {
         clip: {
           clipId: `clip-${Date.now()}`,
           title: req.title,
           roomId: req.roomId,
-          videoPath: `biliclip-recordings/clips/${req.title}.mp4`,
+          videoPath: `${baseDir}/${req.title}.mp4`,
           streamUrl: '',
           durationSec: duration,
           width: 1920,
@@ -356,6 +374,20 @@ const browserFallbackClient: TauriApiClient = {
       return { loggedIn: false, uid: null, uname: null, vipStatus: 0 };
     }
     return fetchLocalJson<BiliAuthStatus>(`${LOCAL_MEDIA_SERVER}/api/bili/logout`, {
+      method: 'POST',
+    });
+  },
+  checkBiliCookieValid: async (): Promise<BiliCookieCheckResult> => {
+    if (isJsdomEnv()) {
+      return {
+        valid: true,
+        expired: false,
+        message: 'Cookie 有效，登录正常（测试账号）',
+        checkedAt: '2026-12-10 21:00:00',
+        auth: { loggedIn: true, uid: 10001, uname: '测试账号', vipStatus: 1 },
+      };
+    }
+    return fetchLocalJson<BiliCookieCheckResult>(`${LOCAL_MEDIA_SERVER}/api/bili/check`, {
       method: 'POST',
     });
   },
@@ -481,6 +513,73 @@ const browserFallbackClient: TauriApiClient = {
     fileSizeBytes: 0,
     elapsedMs: 100,
   }),
+  inspectDanmakuXml: async (xmlPath: string): Promise<DanmakuXmlSummary> => {
+    const empty: DanmakuXmlSummary = {
+      xmlPath,
+      danmakuCount: 0,
+      superChatCount: 0,
+      giftCount: 0,
+      guardCount: 0,
+    };
+    if (isJsdomEnv()) {
+      return empty;
+    }
+    try {
+      return await fetchLocalJson<DanmakuXmlSummary>(`${LOCAL_MEDIA_SERVER}/api/danmaku/inspect`, {
+        method: 'POST',
+        body: JSON.stringify({ xmlPath }),
+      });
+    } catch {
+      return empty;
+    }
+  },
+  loadDanmakuXmlEvents: async (xmlPath: string): Promise<DanmakuOverlayData> => {
+    const empty: DanmakuOverlayData = { xmlPath, danmaku: [], superChats: [] };
+    if (isJsdomEnv()) {
+      return empty;
+    }
+    try {
+      return await fetchLocalJson<DanmakuOverlayData>(`${LOCAL_MEDIA_SERVER}/api/danmaku/events`, {
+        method: 'POST',
+        body: JSON.stringify({ xmlPath }),
+      });
+    } catch {
+      return empty;
+    }
+  },
+  exportMultiVariantVideo: async (
+    req: MultiVariantExportRequest,
+  ): Promise<MultiVariantExportResult> => {
+    if (!isJsdomEnv()) {
+      return fetchLocalJson<MultiVariantExportResult>(`${LOCAL_MEDIA_SERVER}/api/export/multi`, {
+        method: 'POST',
+        body: JSON.stringify(req),
+      });
+    }
+    return {
+      outcomes: req.variants.map((v) => ({
+        variantId: v.variantId,
+        label: v.label,
+        outputVideoPath: `${req.outputDir || 'clips'}/${req.baseName}_${v.label}.mp4`,
+        encoderUsed:
+          !v.includeSubtitles && !v.includeDanmaku && !v.includeSc
+            ? 'copy'
+            : (req.preferredEncoder ?? 'h264_nvenc'),
+        fileSizeBytes: 102400,
+        elapsedMs: 60,
+      })),
+      totalElapsedMs: req.variants.length * 60,
+    };
+  },
+  revealInExplorer: async (path: string): Promise<void> => {
+    if (isJsdomEnv()) {
+      return;
+    }
+    await fetchLocalJson<{ opened: boolean }>(`${LOCAL_MEDIA_SERVER}/api/fs/reveal`, {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    });
+  },
   cancelTask: async () => undefined,
   onTaskProgress: async () => () => undefined,
 };
@@ -490,6 +589,7 @@ const nativeTauriClient: TauriApiClient = {
   getLocalServerUrl: () => invoke<string>('get_local_server_url'),
   detectHardwareEncoder: () => invoke<HardwareEncoder>('detect_hardware_encoder'),
   listLiveRooms: () => invoke<LiveRoomCard[]>('list_live_rooms'),
+  refreshLiveRoomsStatus: () => invoke<LiveRoomCard[]>('refresh_live_rooms_status'),
   subscribeLiveRoom: (roomId: number) => invoke<LiveRoomCard>('subscribe_live_room', { roomId }),
   removeLiveRoom: (roomId: number) => invoke<void>('remove_live_room', { roomId }),
   getRoomLiveEvents: (roomId: number) =>
@@ -555,6 +655,7 @@ const nativeTauriClient: TauriApiClient = {
   pollBiliQr: (qrcodeKey: string) => invoke<BiliQrPollResult>('poll_bili_qr', { qrcodeKey }),
   loginBiliCookie: (cookie: string) => invoke<BiliAuthStatus>('login_bili_cookie', { cookie }),
   logoutBili: () => invoke<BiliAuthStatus>('logout_bili'),
+  checkBiliCookieValid: () => invoke<BiliCookieCheckResult>('check_bili_cookie_valid'),
   getAiWorkerHealth: () => invoke<AiWorkerHealth>('get_ai_worker_health'),
   listVoiceprintModels: () => invoke<VoiceprintModelPack[]>('list_voiceprint_models'),
   importVoiceprintModelPack: (req: ImportModelPackRequest) =>
@@ -568,6 +669,13 @@ const nativeTauriClient: TauriApiClient = {
     invoke<AiTranscribeResult>('run_ai_subtitle_pipeline', { req }),
   exportBurnInVideo: (req: BurnInExportRequest) =>
     invoke<BurnInExportResult>('export_burn_in_video', { req }),
+  inspectDanmakuXml: (xmlPath: string) =>
+    invoke<DanmakuXmlSummary>('inspect_danmaku_xml', { xmlPath }),
+  loadDanmakuXmlEvents: (xmlPath: string) =>
+    invoke<DanmakuOverlayData>('load_danmaku_xml_events', { xmlPath }),
+  exportMultiVariantVideo: (req: MultiVariantExportRequest) =>
+    invoke<MultiVariantExportResult>('export_multi_variant_video', { req }),
+  revealInExplorer: (path: string) => invoke<void>('reveal_in_explorer', { path }),
   cancelTask: (taskId: string) => invoke<void>('cancel_task', { taskId }),
   onTaskProgress: async (handler: (event: TaskProgressEvent) => void) => {
     const unlisten = await listen<TaskProgressEvent>('biliclip://task-progress', (evt) => {

@@ -749,3 +749,290 @@ fn recording_path_naming_convention_and_local_flv_preview_remux() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn danmaku_sc_xml_slicing_ass_rendering_and_multi_variant_batch_export() {
+    use biliclip_studio_lib::core::danmaku_ass::{
+        detect_sidecar_danmaku_xml, merge_ass_with_danmaku_sc, slice_danmaku_xml_file,
+    };
+    use biliclip_studio_lib::core::ffmpeg::{resolve_ffmpeg_binary, run_multi_variant_export};
+    use biliclip_studio_lib::models::schema::{
+        ExportVariantSpec, HardwareEncoder, MultiVariantExportRequest,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let temp_dir = std::env::temp_dir().join(format!("biliclip_multi_exp_{}", uuid::Uuid::new_v4()));
+    let out_dir = temp_dir.join("exports");
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+    // 1. 验证伴随弹幕 XML 自动探测（含单段 _danmaku.xml、重连 _part002.flv 与 BililiveRecorder .xml）
+    let rec_flv = temp_dir.join("乃琳直播_20261210_180000_part002.flv");
+    let rec_xml = temp_dir.join("乃琳直播_20261210_180000_danmaku.xml");
+    std::fs::write(&rec_flv, b"dummy").expect("write dummy flv");
+    let sample_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<i>
+  <chatid>22625027</chatid>
+  <d p="2.000,1,25,16777215,1733558400,0,u1,1">切片前弹幕</d>
+  <d p="12.500,1,25,16750899,1733558412,0,u2,2">高能名场面弹幕!</d>
+  <d p="14.000,5,25,65535,1733558414,0,u3,3">顶部弹幕</d>
+  <sc ts="6.000" user="超级奶淇琳" uid="2026" price="100.00" time="15">跨区间的醒目留言SC</sc>
+  <sc ts="11.000" user="舰长B" uid="2027" price="50.00" time="10">区间内SC</sc>
+</i>"#;
+    std::fs::write(&rec_xml, sample_xml).expect("write sample xml");
+
+    let detected = detect_sidecar_danmaku_xml(&rec_flv).expect("detect _part002 sibling xml");
+    assert_eq!(detected, rec_xml);
+
+    // 2. 验证 [10.0, 20.0] 弹幕与 SC 精准裁切与时间归零（跨区间 SC 从 6s+15s=21s 截断为 0s 开始持续 10s）
+    let sliced_xml = temp_dir.join("clip_danmaku.xml");
+    let summary = slice_danmaku_xml_file(&rec_xml, 10.0, 20.0, &sliced_xml).expect("slice xml");
+    assert_eq!(summary.danmaku_count, 2, "only 2 in-range danmaku should remain");
+    assert_eq!(summary.super_chat_count, 2, "both overlapping and in-range SC should remain");
+    let sliced_text = std::fs::read_to_string(&sliced_xml).expect("read sliced xml");
+    assert!(!sliced_text.contains("切片前弹幕"));
+    assert!(sliced_text.contains("p=\"2.500,1,25,16750899"));
+    assert!(sliced_text.contains("ts=\"0.000\" user=\"超级奶淇琳\""));
+    assert!(sliced_text.contains("ts=\"1.000\" user=\"舰长B\""));
+
+    let overlay_data = biliclip_studio_lib::core::danmaku_ass::load_danmaku_xml_overlay_data(&sliced_xml)
+        .expect("load overlay preview data");
+    assert_eq!(overlay_data.danmaku.len(), 2);
+    assert_eq!(overlay_data.super_chats.len(), 2);
+    assert_eq!(overlay_data.danmaku[0].text, "高能名场面弹幕!");
+    assert_eq!(overlay_data.super_chats[0].user_name, "超级奶淇琳");
+
+    // 3. 验证 DanmakuFactory 风格 ASS 合并（Layer 0 弹幕、Layer 1 SC、Layer 2+ 语音字幕）
+    let base_ass = "\u{feff}[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,28,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.50,0:00:02.00,Default,乃琳,0,0,0,,语音字幕置顶\n";
+    let merged = merge_ass_with_danmaku_sc(
+        base_ass,
+        Some(&sliced_xml),
+        true,
+        true,
+        true,
+        640,
+        360,
+    )
+    .expect("merge ass");
+    assert!(merged.contains("Style: BiliDM_Scroll"));
+    assert!(merged.contains("Style: BiliSC_Card"));
+    assert!(merged.contains("Dialogue: 2,0:00:00.50,0:00:02.00,Default,乃琳"));
+    assert!(merged.contains("高能名场面弹幕!"));
+    assert!(merged.contains("跨区间的醒目留言SC"));
+
+    // 4. 合成真实 2 秒 MP4 并验证一次同时导出 3 种方案（纯视频无损版 + 仅弹幕字幕版 + 弹幕SC全量版）
+    let ffmpeg = resolve_ffmpeg_binary();
+    let src_mp4 = temp_dir.join("clip_src.mp4");
+    let status = std::process::Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x121316:s=640x360:r=30:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            src_mp4.to_str().expect("utf8"),
+        ])
+        .status()
+        .expect("synth src mp4");
+    assert!(status.success());
+
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    let multi_res = rt
+        .block_on(run_multi_variant_export(
+            &ffmpeg,
+            &MultiVariantExportRequest {
+                input_video_path: src_mp4.to_string_lossy().to_string(),
+                output_dir: out_dir.to_string_lossy().to_string(),
+                base_name: "乃琳高能切片".to_string(),
+                ass_content: base_ass.to_string(),
+                danmaku_xml_path: Some(sliced_xml.to_string_lossy().to_string()),
+                video_width: 640,
+                video_height: 360,
+                preferred_encoder: Some(HardwareEncoder::Libx264),
+                quality: Some(24),
+                variants: vec![
+                    ExportVariantSpec {
+                        variant_id: "pure_video".to_string(),
+                        label: "纯视频".to_string(),
+                        include_subtitles: false,
+                        include_danmaku: false,
+                        include_sc: false,
+                    },
+                    ExportVariantSpec {
+                        variant_id: "danmaku_subtitles".to_string(),
+                        label: "带弹幕字幕".to_string(),
+                        include_subtitles: true,
+                        include_danmaku: true,
+                        include_sc: false,
+                    },
+                    ExportVariantSpec {
+                        variant_id: "full_all".to_string(),
+                        label: "全量弹幕SC字幕".to_string(),
+                        include_subtitles: true,
+                        include_danmaku: true,
+                        include_sc: true,
+                    },
+                ],
+            },
+            None,
+            CancellationToken::new(),
+        ))
+        .expect("multi variant export");
+
+    assert_eq!(multi_res.outcomes.len(), 3);
+    assert_eq!(multi_res.outcomes[0].encoder_used, "copy");
+    assert_eq!(multi_res.outcomes[1].encoder_used, "libx264");
+    assert_eq!(multi_res.outcomes[2].encoder_used, "libx264");
+    for outcome in &multi_res.outcomes {
+        assert!(
+            std::path::Path::new(&outcome.output_video_path).is_file(),
+            "missing exported variant: {}",
+            outcome.output_video_path
+        );
+        assert!(outcome.file_size_bytes > 1000);
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn export_dir_normalization_and_explorer_path_formatting() {
+    use biliclip_studio_lib::core::workspace_store::{
+        format_path_for_explorer, normalize_user_dir_path, reveal_path_in_file_manager,
+    };
+    use std::path::{Path, PathBuf};
+
+    assert_eq!(normalize_user_dir_path("   "), None);
+    assert_eq!(normalize_user_dir_path("\"\""), None);
+    assert_eq!(
+        normalize_user_dir_path("  \"E:\\CustomExports\"  "),
+        Some(PathBuf::from("E:\\CustomExports"))
+    );
+    #[cfg(target_os = "windows")]
+    {
+        assert_eq!(normalize_user_dir_path("D:"), Some(PathBuf::from("D:\\")));
+        assert_eq!(
+            format_path_for_explorer(Path::new(r"\\?\E:\Clips/demo.mp4")),
+            r"E:\Clips\demo.mp4"
+        );
+    }
+
+    let missing_err = reveal_path_in_file_manager("Z:\\__nonexistent_biliclip_dir__\\missing.mp4")
+        .expect_err("nonexistent path must return structured error");
+    assert!(
+        missing_err.to_string().contains("不存在"),
+        "error should explain missing path: {missing_err}"
+    );
+}
+
+#[test]
+fn bililive_recorder_edge_cases_mcdn_filter_qn_fallback_buvid3_and_unique_file() {
+    use biliclip_studio_lib::core::live_recorder::{
+        effective_bili_cookie, extract_preferred_stream_url_with_host_index,
+        open_unique_recording_file, select_best_available_qn,
+    };
+
+    // 1. 优先过滤 .mcdn. PCDN 节点，仅在无官方 CDN 时兜底使用 .mcdn.
+    let mixed_hosts_json = r#"{
+        "data": {
+            "playurl_info": {
+                "playurl": {
+                    "stream": [{
+                        "format": [{
+                            "format_name": "flv",
+                            "codec": [{
+                                "codec_name": "avc",
+                                "base_url": "/live-bvc/room.flv?",
+                                "url_info": [
+                                    { "host": "https://xy123x456xy.mcdn.bilivideo.cn:486", "extra": "t=mcdn" },
+                                    { "host": "https://d1--cn-gotcha04.bilivideo.com", "extra": "t=official1" },
+                                    { "host": "https://d1--cn-gotcha208.bilivideo.com", "extra": "t=official2" }
+                                ]
+                            }]
+                        }]
+                    }]
+                }
+            }
+        }
+    }"#;
+    let pick0 = extract_preferred_stream_url_with_host_index(mixed_hosts_json, 0).expect("pick0");
+    let pick1 = extract_preferred_stream_url_with_host_index(mixed_hosts_json, 1).expect("pick1");
+    assert!(!pick0.contains(".mcdn."), "must skip .mcdn. node: {pick0}");
+    assert!(!pick1.contains(".mcdn."), "must skip .mcdn. node on rotation: {pick1}");
+    assert_ne!(pick0, pick1, "should rotate across official CDN hosts");
+
+    let only_mcdn_json = r#"{
+        "data": {
+            "playurl_info": {
+                "playurl": {
+                    "stream": [{
+                        "format": [{
+                            "format_name": "flv",
+                            "codec": [{
+                                "codec_name": "avc",
+                                "base_url": "/live-bvc/room.flv?",
+                                "url_info": [
+                                    { "host": "https://xy123x456xy.mcdn.bilivideo.cn:486", "extra": "t=only" }
+                                ]
+                            }]
+                        }]
+                    }]
+                }
+            }
+        }
+    }"#;
+    let fallback = extract_preferred_stream_url_with_host_index(only_mcdn_json, 0).expect("fallback");
+    assert!(fallback.contains(".mcdn."), "should fallback to mcdn only when no official CDN exists");
+
+    // 2. 两步画质协商与优雅降级
+    assert_eq!(select_best_available_qn(10000, &[10000, 400, 250]), Some(10000));
+    assert_eq!(select_best_available_qn(20000, &[10000, 400, 250]), Some(10000));
+    assert_eq!(select_best_available_qn(400, &[10000, 250, 150]), Some(250));
+    assert_eq!(select_best_available_qn(80, &[250, 400]), Some(400));
+    assert_eq!(select_best_available_qn(10000, &[]), None);
+
+    // 3. 进程级稳定 buvid3 兜底 Cookie 防 412
+    assert_eq!(effective_bili_cookie(Some("SESSDATA=abc")), "SESSDATA=abc");
+    let auto1 = effective_bili_cookie(None);
+    let auto2 = effective_bili_cookie(Some("   "));
+    assert!(auto1.starts_with("buvid3=") && auto1.ends_with("infoc"));
+    assert_eq!(auto1, auto2);
+
+    // 4. 非破坏性唯一录播文件创建（绝不截断覆盖已有同秒录播）
+    let temp_dir = std::env::temp_dir().join(format!("biliclip_uniq_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let base_file = temp_dir.join("直播测试_20261212_120000.flv");
+    std::fs::write(&base_file, b"EXISTING_RECORDING_BYTES").expect("seed existing file");
+
+    let (p2, f2) = open_unique_recording_file(&base_file).expect("open unique _r2");
+    drop(f2);
+    let (p3, f3) = open_unique_recording_file(&base_file).expect("open unique _r3");
+    drop(f3);
+    assert_eq!(
+        p2.file_name().and_then(|s| s.to_str()),
+        Some("直播测试_20261212_120000_r2.flv")
+    );
+    assert_eq!(
+        p3.file_name().and_then(|s| s.to_str()),
+        Some("直播测试_20261212_120000_r3.flv")
+    );
+    assert_eq!(
+        std::fs::read(&base_file).expect("read original"),
+        b"EXISTING_RECORDING_BYTES",
+        "existing recording file must never be truncated or overwritten"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

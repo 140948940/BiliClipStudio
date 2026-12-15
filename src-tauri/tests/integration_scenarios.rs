@@ -143,6 +143,7 @@ async fn scn_live_003_ass_002_eng_001_and_flow_001_end_to_end() {
         start_sec: 1.0,
         end_sec: 3.0,
         title: "高能切片测试".to_string(),
+        output_dir: None,
     };
     let clip_res = run_lossless_clip(
         &ffmpeg_bin,

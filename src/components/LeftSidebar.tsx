@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react';
 import { App as AntdApp, Button, Input, Tag, Tooltip } from 'antd';
 import { FolderOpen, Play, Plus, Radio, Settings, Square, Trash2, Wrench } from 'lucide-react';
+import {
+  clearRoomManuallyStopped,
+  markRoomManuallyStopped,
+  triggerAutoRecordCheck,
+} from '../hooks/useAutoRecordMonitor';
 import { formatIpcError, getTauriApiClient } from '../services/tauriApi';
 import { useSettingsStore } from '../stores/useSettingsStore';
 import { useWorkspaceStore } from '../stores/useWorkspaceStore';
@@ -22,6 +27,7 @@ export function LeftSidebar(): JSX.Element {
   const setActiveRoom = useWorkspaceStore((s) => s.setActiveRoom);
   const customRecordingDir = useSettingsStore((s) => s.customRecordingDir);
   const recordingQualityQn = useSettingsStore((s) => s.recordingQualityQn);
+  const autoRecordOnLive = useSettingsStore((s) => s.autoRecordOnLive);
   const setSettingsModalOpen = useSettingsStore((s) => s.setSettingsModalOpen);
 
   useEffect(() => {
@@ -58,6 +64,10 @@ export function LeftSidebar(): JSX.Element {
       setActiveRoom(card.roomId);
       setRoomInput('');
       message.success(`已订阅直播间 #${card.roomId}`);
+      if (useSettingsStore.getState().autoRecordOnLive) {
+        clearRoomManuallyStopped(card.roomId);
+        triggerAutoRecordCheck();
+      }
     } catch (err) {
       message.error(`订阅失败：${formatIpcError(err)}`);
     } finally {
@@ -78,6 +88,11 @@ export function LeftSidebar(): JSX.Element {
             outputDir: outputDir || undefined,
             qn: recordingQualityQn,
           });
+      if (isRecording) {
+        markRoomManuallyStopped(roomId);
+      } else {
+        clearRoomManuallyStopped(roomId);
+      }
       upsertLiveRoom(updated);
       setActiveRoom(updated.roomId);
       if (!isRecording) {
@@ -154,6 +169,7 @@ export function LeftSidebar(): JSX.Element {
           <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: STUDIO_TOKENS.textSecondary }}>
             {customRecordingDir.trim() || '默认录播目录'} ·{' '}
             {RECORDING_QUALITY_OPTIONS.find((o) => o.value === recordingQualityQn)?.label.split(' ')[0] ?? '原画'}
+            {autoRecordOnLive ? ' · 自动开播录' : ''}
           </span>
           <Settings size={11} color={STUDIO_TOKENS.textSecondary} style={{ flexShrink: 0 }} />
         </div>

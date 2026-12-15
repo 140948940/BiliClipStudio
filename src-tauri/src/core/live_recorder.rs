@@ -13,7 +13,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -53,6 +53,10 @@ pub struct ResolvedBiliRoom {
 
 #[derive(Deserialize)]
 struct RoomInfoResp {
+    #[serde(default)]
+    code: i64,
+    #[serde(default)]
+    message: String,
     data: Option<RoomInfoData>,
 }
 
@@ -81,6 +85,10 @@ struct MasterUserInfo {
 
 #[derive(Deserialize)]
 struct PlayInfoResp {
+    #[serde(default)]
+    code: i64,
+    #[serde(default)]
+    message: String,
     data: Option<PlayInfoData>,
 }
 
@@ -114,6 +122,10 @@ struct FormatEntry {
 struct CodecEntry {
     #[serde(default)]
     codec_name: String,
+    #[serde(default)]
+    current_qn: u32,
+    #[serde(default)]
+    accept_qn: Vec<u32>,
     base_url: String,
     url_info: Vec<UrlInfoEntry>,
 }
@@ -122,6 +134,110 @@ struct CodecEntry {
 struct UrlInfoEntry {
     host: String,
     extra: String,
+}
+
+/// 生成进程级稳定 `buvid3` Cookie（对标 BililiveRecorder `HttpApiClient`，未登录时防止 B 站轮询返回 412 风控）。
+pub fn effective_bili_cookie(user_cookie: Option<&str>) -> String {
+    if let Some(ck) = user_cookie.map(str::trim).filter(|c| !c.is_empty()) {
+        return ck.to_string();
+    }
+    static FALLBACK_BUVID3: OnceLock<String> = OnceLock::new();
+    let buvid = FALLBACK_BUVID3.get_or_init(|| {
+        let id = uuid::Uuid::new_v4().to_string().to_uppercase();
+        format!("buvid3={id}12345infoc")
+    });
+    buvid.clone()
+}
+
+/// 判断 IO 错误是否为磁盘空间已满（对标 BililiveRecorder `HR_ERROR_DISK_FULL`，立即停止重试防止死循环）。
+pub fn is_disk_full_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if matches!(err.raw_os_error(), Some(39) | Some(112)) {
+            return true;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if matches!(err.raw_os_error(), Some(28)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 打开唯一录播文件（对标 BililiveRecorder `FileMode.CreateNew`：若同秒文件已存在则追加 `_rN`，绝不截断覆盖已有录播）。
+pub fn open_unique_recording_file(preferred_path: &Path) -> std::io::Result<(PathBuf, File)> {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(preferred_path)
+    {
+        Ok(f) => return Ok((preferred_path.to_path_buf(), f)),
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => {}
+    }
+
+    let parent = preferred_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = preferred_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("recording");
+    let ext = preferred_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("flv");
+
+    for retry in 2..=999u32 {
+        let candidate = parent.join(format!("{stem}_r{retry}.{ext}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => return Ok((candidate, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    let fallback = parent.join(format!(
+        "{stem}_{}.{ext}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&fallback)?;
+    Ok((fallback, f))
+}
+
+/// 在 B 站返回的 `accept_qn` 列表中为期望画质 `preferred_qn` 选择最佳实际可用画质（无精确匹配时向下回退最高可用画质）。
+pub fn select_best_available_qn(preferred_qn: u32, accept_qn: &[u32]) -> Option<u32> {
+    if accept_qn.is_empty() {
+        return None;
+    }
+    if accept_qn.contains(&preferred_qn) {
+        return Some(preferred_qn);
+    }
+    accept_qn
+        .iter()
+        .copied()
+        .filter(|&q| q <= preferred_qn)
+        .max()
+        .or_else(|| accept_qn.iter().copied().max())
+}
+
+fn attach_bili_api_headers(req: reqwest::RequestBuilder, cookie: &str) -> reqwest::RequestBuilder {
+    req.header("User-Agent", BILI_BROWSER_UA)
+        .header("Accept", "application/json, text/javascript, */*; q=0.01")
+        .header("Accept-Language", "zh-CN")
+        .header("Origin", "https://live.bilibili.com")
+        .header("Referer", "https://live.bilibili.com/")
+        .header("Cookie", cookie)
 }
 
 /// 将主播名称或标题清洗为 Windows/macOS/Linux 均合法的安全文件/目录名片段。
@@ -186,7 +302,7 @@ pub async fn fetch_bilibili_room_info_with_cookie(
     fetch_bilibili_room_info_with_host(client, room_id, cookie, preferred_qn, 0).await
 }
 
-/// 轮询 B 站直播接口，支持按 `host_index` 轮换 B 站 CDN 节点（参考 BililiveRecorder 断流切节点策略）。
+/// 轮询 B 站直播接口，支持按 `host_index` 轮换 B 站非 `.mcdn.` 官方 CDN 节点与两步画质协商（对标 BililiveRecorder）。
 pub async fn fetch_bilibili_room_info_with_host(
     client: &Client,
     room_id: u64,
@@ -194,16 +310,25 @@ pub async fn fetch_bilibili_room_info_with_host(
     preferred_qn: Option<u32>,
     host_index: usize,
 ) -> Result<ResolvedBiliRoom> {
-    let ua = BILI_BROWSER_UA;
+    let eff_cookie = effective_bili_cookie(cookie);
     let info_url = format!("https://api.live.bilibili.com/room/v1/Room/get_info?room_id={room_id}");
-    let mut info_req = client
-        .get(&info_url)
-        .header("User-Agent", ua)
-        .header("Referer", "https://live.bilibili.com/");
-    if let Some(ck) = cookie.filter(|c| !c.trim().is_empty()) {
-        info_req = info_req.header("Cookie", ck);
+    let info_http = attach_bili_api_headers(client.get(&info_url), &eff_cookie)
+        .send()
+        .await?;
+    if info_http.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+        anyhow::bail!("ROOM_RATE_LIMITED: B 站房间接口触发 412 风控限流");
     }
-    let resp = info_req.send().await?.json::<RoomInfoResp>().await?;
+    let resp = info_http.json::<RoomInfoResp>().await?;
+    if resp.code == 19002005 {
+        anyhow::bail!("ROOM_ENCRYPTED: 直播间 #{room_id} 已加密，无法获取直播流");
+    }
+    if resp.code != 0 && resp.data.is_none() {
+        anyhow::bail!(
+            "查询直播间 #{room_id} 失败 (code={}): {}",
+            resp.code,
+            resp.message
+        );
+    }
 
     let data = resp
         .data
@@ -215,14 +340,10 @@ pub async fn fetch_bilibili_room_info_with_host(
         "https://api.live.bilibili.com/live_user/v1/Master/info?uid={}",
         data.uid
     );
-    let mut master_req = client
-        .get(&master_url)
-        .header("User-Agent", ua)
-        .header("Referer", "https://live.bilibili.com/");
-    if let Some(ck) = cookie.filter(|c| !c.trim().is_empty()) {
-        master_req = master_req.header("Cookie", ck);
-    }
-    if let Ok(m_resp) = master_req.send().await {
+    if let Ok(m_resp) = attach_bili_api_headers(client.get(&master_url), &eff_cookie)
+        .send()
+        .await
+    {
         if let Ok(parsed) = m_resp.json::<MasterInfoResp>().await {
             if let Some(uname) = parsed.data.and_then(|d| d.info).map(|i| i.uname) {
                 if !uname.trim().is_empty() {
@@ -235,21 +356,38 @@ pub async fn fetch_bilibili_room_info_with_host(
     let target_qn = preferred_qn.unwrap_or(10000);
     let mut flv_url = None;
     if is_live {
-        let play_url = format!(
-            "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id={}&protocol=0,1&format=0,1,2&codec=0,1&qn={target_qn}&platform=web",
-            data.room_id
-        );
-        let mut play_req = client
-            .get(&play_url)
-            .header("User-Agent", ua)
-            .header("Referer", "https://live.bilibili.com/");
-        if let Some(ck) = cookie.filter(|c| !c.trim().is_empty()) {
-            play_req = play_req.header("Cookie", ck);
+        let fetch_play_info = |qn: u32| {
+            let play_url = format!(
+                "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id={}&no_playurl=0&mask=1&qn={qn}&platform=web&protocol=0,1&format=0,1,2&codec=0,1,2&dolby=5&panorama=1&hdr_type=0,1",
+                data.room_id
+            );
+            attach_bili_api_headers(client.get(&play_url), &eff_cookie).send()
+        };
+
+        let first_resp = fetch_play_info(target_qn).await?;
+        if first_resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+            anyhow::bail!("ROOM_RATE_LIMITED: B 站拉流接口触发 412 风控限流");
         }
-        if let Ok(play_resp) = play_req.send().await {
-            if let Ok(parsed) = play_resp.json::<PlayInfoResp>().await {
-                flv_url = extract_preferred_flv_url(parsed, host_index);
+        let parsed = first_resp.json::<PlayInfoResp>().await?;
+        if parsed.code == 19002005 {
+            anyhow::bail!(
+                "ROOM_ENCRYPTED: 直播间 #{} 已加密，无法获取直播流 ({})",
+                data.room_id,
+                parsed.message
+            );
+        }
+        let negotiate_qn = collect_best_negotiated_qn(&parsed, target_qn);
+        if let Some((best_qn, current_qn)) = negotiate_qn {
+            if best_qn != current_qn {
+                if let Ok(second_http) = fetch_play_info(best_qn).await {
+                    if let Ok(second_parsed) = second_http.json::<PlayInfoResp>().await {
+                        flv_url = extract_preferred_flv_url(second_parsed, host_index);
+                    }
+                }
             }
+        }
+        if flv_url.is_none() {
+            flv_url = extract_preferred_flv_url(parsed, host_index);
         }
     }
 
@@ -261,6 +399,28 @@ pub async fn fetch_bilibili_room_info_with_host(
         is_live,
         flv_url,
     })
+}
+
+fn collect_best_negotiated_qn(parsed: &PlayInfoResp, preferred_qn: u32) -> Option<(u32, u32)> {
+    let streams = &parsed.data.as_ref()?.playurl_info.as_ref()?.playurl.as_ref()?.stream;
+    let mut accept_all: Vec<u32> = Vec::new();
+    let mut current_qn: u32 = 0;
+    for s in streams {
+        for fmt in &s.format {
+            for codec in &fmt.codec {
+                if current_qn == 0 && codec.current_qn > 0 {
+                    current_qn = codec.current_qn;
+                }
+                for &q in &codec.accept_qn {
+                    if !accept_all.contains(&q) {
+                        accept_all.push(q);
+                    }
+                }
+            }
+        }
+    }
+    let best = select_best_available_qn(preferred_qn, &accept_all)?;
+    Some((best, current_qn))
 }
 
 /// 优先选择 `flv + avc` (H.264) 直播流；若房间仅提供 `http_hls`（如 `fmp4`/`ts`，典型房间 #22637261），
@@ -278,12 +438,35 @@ pub fn extract_preferred_stream_url_with_host_index(
     extract_preferred_flv_url(parsed, host_index)
 }
 
+fn is_mcdn_host(host: &str) -> bool {
+    host.to_ascii_lowercase().contains(".mcdn.")
+}
+
+fn pick_preferring_non_mcdn(
+    official: Vec<String>,
+    mcdn: Vec<String>,
+    host_index: usize,
+) -> Option<String> {
+    // 严格对标 BililiveRecorder RecordTaskBase.cs：优先在官方 CDN 节点轮换，彻底避开易限流断流的 .mcdn. PCDN 节点
+    if !official.is_empty() {
+        Some(official[host_index % official.len()].clone())
+    } else if !mcdn.is_empty() {
+        Some(mcdn[host_index % mcdn.len()].clone())
+    } else {
+        None
+    }
+}
+
 fn extract_preferred_flv_url(parsed: PlayInfoResp, host_index: usize) -> Option<String> {
     let streams = parsed.data?.playurl_info?.playurl?.stream;
-    let mut flv_avc: Vec<String> = Vec::new();
-    let mut hls_avc: Vec<String> = Vec::new();
-    let mut flv_any: Vec<String> = Vec::new();
-    let mut hls_any: Vec<String> = Vec::new();
+    let mut flv_avc_official: Vec<String> = Vec::new();
+    let mut flv_avc_mcdn: Vec<String> = Vec::new();
+    let mut hls_avc_official: Vec<String> = Vec::new();
+    let mut hls_avc_mcdn: Vec<String> = Vec::new();
+    let mut flv_any_official: Vec<String> = Vec::new();
+    let mut flv_any_mcdn: Vec<String> = Vec::new();
+    let mut hls_any_official: Vec<String> = Vec::new();
+    let mut hls_any_mcdn: Vec<String> = Vec::new();
 
     for s in streams {
         for fmt in s.format {
@@ -296,35 +479,44 @@ fn extract_preferred_flv_url(parsed: PlayInfoResp, host_index: usize) -> Option<
             for codec in fmt.codec {
                 let is_avc = codec.codec_name.eq_ignore_ascii_case("avc");
                 for host_info in codec.url_info {
+                    let mcdn = is_mcdn_host(&host_info.host);
                     let url = format!("{}{}{}", host_info.host, codec.base_url, host_info.extra);
                     if is_flv {
                         if is_avc {
-                            flv_avc.push(url.clone());
+                            if mcdn {
+                                flv_avc_mcdn.push(url.clone());
+                            } else {
+                                flv_avc_official.push(url.clone());
+                            }
                         }
-                        flv_any.push(url);
+                        if mcdn {
+                            flv_any_mcdn.push(url);
+                        } else {
+                            flv_any_official.push(url);
+                        }
                     } else {
                         if is_avc {
-                            hls_avc.push(url.clone());
+                            if mcdn {
+                                hls_avc_mcdn.push(url.clone());
+                            } else {
+                                hls_avc_official.push(url.clone());
+                            }
                         }
-                        hls_any.push(url);
+                        if mcdn {
+                            hls_any_mcdn.push(url);
+                        } else {
+                            hls_any_official.push(url);
+                        }
                     }
                 }
             }
         }
     }
 
-    let pick = |list: Vec<String>| -> Option<String> {
-        if list.is_empty() {
-            None
-        } else {
-            Some(list[host_index % list.len()].clone())
-        }
-    };
-
-    pick(flv_avc)
-        .or_else(|| pick(hls_avc))
-        .or_else(|| pick(flv_any))
-        .or_else(|| pick(hls_any))
+    pick_preferring_non_mcdn(flv_avc_official, flv_avc_mcdn, host_index)
+        .or_else(|| pick_preferring_non_mcdn(hls_avc_official, hls_avc_mcdn, host_index))
+        .or_else(|| pick_preferring_non_mcdn(flv_any_official, flv_any_mcdn, host_index))
+        .or_else(|| pick_preferring_non_mcdn(hls_any_official, hls_any_mcdn, host_index))
 }
 
 fn is_hls_stream_url(url: &str) -> bool {
@@ -780,21 +972,31 @@ pub async fn record_flv_stream_to_disk_with_options(
                             bytes,
                         } => {
                             if current_file.is_none() {
-                                let seg_path = output_dir.join(
+                                let preferred_seg_path = output_dir.join(
                                     build_recording_segment_filename(&file_prefix, segment_index),
                                 );
+                                let (actual_seg_path, f) =
+                                    open_unique_recording_file(&preferred_seg_path).map_err(|e| {
+                                        if is_disk_full_error(&e) {
+                                            anyhow!("DISK_FULL: 磁盘空间已满，已停止录制以保护已有文件 ({e})")
+                                        } else {
+                                            anyhow::Error::from(e)
+                                        }
+                                    })?;
                                 if let Ok(mut card) = room_state.lock() {
-                                    card.flv_path = Some(seg_path.to_string_lossy().to_string());
+                                    card.flv_path =
+                                        Some(actual_seg_path.to_string_lossy().to_string());
                                 }
-                                let f = OpenOptions::new()
-                                    .create(true)
-                                    .write(true)
-                                    .truncate(true)
-                                    .open(seg_path)?;
                                 current_file = Some(BufWriter::with_capacity(256 * 1024, f));
                             }
                             if let Some(file) = current_file.as_mut() {
-                                file.write_all(&bytes)?;
+                                file.write_all(&bytes).map_err(|e| {
+                                    if is_disk_full_error(&e) {
+                                        anyhow!("DISK_FULL: 磁盘空间已满，已停止录制 ({e})")
+                                    } else {
+                                        anyhow::Error::from(e)
+                                    }
+                                })?;
                             }
                             if let Some((_, stdin)) = hls_muxer.as_mut() {
                                 if let Some(rebased) = rebase_flv_chunk_for_continuous_pipe(
@@ -830,19 +1032,28 @@ pub async fn record_flv_stream_to_disk_with_options(
                             }
                             hls_ts_offset_ms = hls_last_written_ts_ms.saturating_add(33);
                             hls_header_sent = true;
-                            let seg_path = output_dir.join(
+                            let preferred_seg_path = output_dir.join(
                                 build_recording_segment_filename(&file_prefix, segment_index),
                             );
+                            let (actual_seg_path, f) =
+                                open_unique_recording_file(&preferred_seg_path).map_err(|e| {
+                                    if is_disk_full_error(&e) {
+                                        anyhow!("DISK_FULL: 磁盘空间已满，无法新建录制分段 ({e})")
+                                    } else {
+                                        anyhow::Error::from(e)
+                                    }
+                                })?;
                             if let Ok(mut card) = room_state.lock() {
-                                card.flv_path = Some(seg_path.to_string_lossy().to_string());
+                                card.flv_path = Some(actual_seg_path.to_string_lossy().to_string());
                             }
-                            let f = OpenOptions::new()
-                                .create(true)
-                                .write(true)
-                                .truncate(true)
-                                .open(seg_path)?;
                             let mut next = BufWriter::with_capacity(256 * 1024, f);
-                            next.write_all(&header_bytes)?;
+                            next.write_all(&header_bytes).map_err(|e| {
+                                if is_disk_full_error(&e) {
+                                    anyhow!("DISK_FULL: 磁盘空间已满，写入新分段头失败 ({e})")
+                                } else {
+                                    anyhow::Error::from(e)
+                                }
+                            })?;
                             current_file = Some(next);
                         }
                     }
@@ -895,7 +1106,8 @@ pub async fn record_flv_stream_to_disk_with_options(
             break;
         }
 
-        // 若本连接已有有效音视频落盘，安全切至下一分段并记录累计时间偏移供 HLS 连续播放
+        // 若本连接已有有效音视频落盘，安全切至下一分段并记录累计时间偏移供 HLS 连续播放；
+        // 若尚未落盘（如坏节点/首包截断），同样重置修复器缓冲防止脏字节污染下一次重连。
         if session_bytes > 0 {
             hls_ts_offset_ms = hls_last_written_ts_ms
                 .max(hls_ts_offset_ms.saturating_add(repairer.last_output_ts_ms()))
@@ -906,7 +1118,13 @@ pub async fn record_flv_stream_to_disk_with_options(
             reconnect_attempt = reconnect_attempt.wrapping_add(1);
             consecutive_offline = 0;
         } else {
+            repairer.reset_for_reconnect(repairer.segment_count());
             reconnect_attempt = reconnect_attempt.wrapping_add(1);
+        }
+
+        if let Ok(mut card) = room_state.lock() {
+            card.status = LiveRoomStatus::Reconnecting;
+            card.bitrate_kbps = 0;
         }
 
         let backoff_secs = (2 + (reconnect_attempt as u64).min(6)).min(8);
@@ -915,7 +1133,7 @@ pub async fn record_flv_stream_to_disk_with_options(
             _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
         }
 
-        // 重新拉取最新流地址与备用 CDN Host，仅当连续 3 次确认未开播时才真正结束录制
+        // 重新拉取最新流地址与备用官方 CDN 节点，对标 BililiveRecorder 区分加密房间/412限流/下播宽限期
         match fetch_bilibili_room_info_with_host(
             &api_client,
             room_id,
@@ -927,6 +1145,11 @@ pub async fn record_flv_stream_to_disk_with_options(
         {
             Ok(info) if info.is_live => {
                 consecutive_offline = 0;
+                if let Ok(mut card) = room_state.lock() {
+                    card.title = info.title;
+                    card.anchor_name = info.anchor_name;
+                    card.status = LiveRoomStatus::Recording;
+                }
                 if let Some(next_url) = info.flv_url {
                     current_url = next_url;
                 }
@@ -942,8 +1165,25 @@ pub async fn record_flv_stream_to_disk_with_options(
                     _ = tokio::time::sleep(Duration::from_secs(6)) => {}
                 }
             }
-            Err(_) => {
-                // 瞬时网络抖动，继续退避重连直至用户手动停止
+            Err(err) => {
+                let err_msg = err.to_string();
+                if err_msg.contains("ROOM_ENCRYPTED") {
+                    ws_cancel.cancel();
+                    if let Some((mut child, mut stdin)) = hls_muxer.take() {
+                        let _ = stdin.shutdown().await;
+                        drop(stdin);
+                        let _ = child.kill().await;
+                    }
+                    flush_danmaku_lock_free(&danmaku, &room_state, &xml_path, &events_json_path);
+                    return Err(err);
+                }
+                if err_msg.contains("ROOM_RATE_LIMITED") {
+                    // 触发 412 风控时延长退避，避免持续请求加剧限流
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                    }
+                }
             }
         }
     }
@@ -959,4 +1199,101 @@ pub async fn record_flv_stream_to_disk_with_options(
 
     flush_danmaku_lock_free(&danmaku, &room_state, &xml_path, &events_json_path);
     Ok(())
+}
+
+/// 批量轮询并刷新已订阅非录制直播间的开播状态（短超时、无嵌套锁、防 B 站接口限流，供自动开播检测使用）。
+pub async fn refresh_subscribed_rooms_status(
+    rooms: &Mutex<std::collections::HashMap<u64, Arc<Mutex<LiveRoomCard>>>>,
+    cookie: Option<&str>,
+) -> (Vec<LiveRoomCard>, bool) {
+    let targets: Vec<(u64, Arc<Mutex<LiveRoomCard>>)> = {
+        let Ok(guard) = rooms.lock() else {
+            return (Vec::new(), false);
+        };
+        guard
+            .iter()
+            .map(|(rid, arc)| (*rid, arc.clone()))
+            .collect()
+    };
+
+    let api_client = build_api_http_client();
+    let mut changed = false;
+    let mut migrations: Vec<(u64, u64, Arc<Mutex<LiveRoomCard>>)> = Vec::new();
+
+    for (idx, (room_id, room_arc)) in targets.iter().enumerate() {
+        let should_poll = room_arc
+            .lock()
+            .map(|c| {
+                !matches!(
+                    c.status,
+                    LiveRoomStatus::Recording | LiveRoomStatus::Reconnecting
+                ) && c.recording_task_id.is_none()
+            })
+            .unwrap_or(false);
+        if !should_poll {
+            continue;
+        }
+        if idx > 0 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        match fetch_bilibili_room_info_with_cookie(&api_client, *room_id, cookie, None).await {
+            Ok(info) => {
+                if let Ok(mut card) = room_arc.lock() {
+                    if !matches!(
+                        card.status,
+                        LiveRoomStatus::Recording | LiveRoomStatus::Reconnecting
+                    ) && card.recording_task_id.is_none()
+                    {
+                        let next_status = if info.is_live {
+                            LiveRoomStatus::Live
+                        } else {
+                            LiveRoomStatus::Offline
+                        };
+                        if card.room_id != info.real_room_id {
+                            card.room_id = info.real_room_id;
+                            migrations.push((*room_id, info.real_room_id, room_arc.clone()));
+                            changed = true;
+                        }
+                        if card.status != next_status
+                            || card.title != info.title
+                            || card.anchor_name != info.anchor_name
+                        {
+                            card.status = next_status;
+                            card.title = info.title;
+                            card.anchor_name = info.anchor_name;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                // 412 风控限流时立即提前结束本轮批量轮询，保护其他房间不继续触发限流
+                if err.to_string().contains("ROOM_RATE_LIMITED") {
+                    break;
+                }
+            }
+        }
+    }
+
+    if !migrations.is_empty() {
+        if let Ok(mut guard) = rooms.lock() {
+            for (old_id, real_id, arc) in migrations {
+                guard.remove(&old_id);
+                guard.entry(real_id).or_insert(arc);
+            }
+        }
+    }
+
+    let latest_arcs: Vec<Arc<Mutex<LiveRoomCard>>> = rooms
+        .lock()
+        .map(|g| g.values().cloned().collect())
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(latest_arcs.len());
+    for room_arc in latest_arcs {
+        if let Ok(card) = room_arc.lock() {
+            out.push(card.clone());
+        }
+    }
+    out.sort_by_key(|c| c.room_id);
+    (out, changed)
 }

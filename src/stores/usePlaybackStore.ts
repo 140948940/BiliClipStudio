@@ -62,16 +62,22 @@ export const usePlaybackStore = create<PlaybackStoreState>((set) => ({
 
   markIn: (sec) =>
     set((state) => {
-      const target = sec ?? state.currentTimeSec;
-      const out = state.markOutSec !== null && state.markOutSec <= target ? null : state.markOutSec;
-      return { markInSec: Number(target.toFixed(3)), markOutSec: out };
+      const target = Number(Math.max(0, sec ?? state.currentTimeSec).toFixed(3));
+      const out =
+        state.markOutSec !== null && state.markOutSec <= target
+          ? Number(Math.min(state.durationSec, target + 5).toFixed(3))
+          : state.markOutSec;
+      return { markInSec: target, markOutSec: out };
     }),
 
   markOut: (sec) =>
     set((state) => {
-      const target = sec ?? state.currentTimeSec;
-      const markInVal = state.markInSec !== null && target <= state.markInSec ? 0 : state.markInSec;
-      return { markInSec: markInVal, markOutSec: Number(target.toFixed(3)) };
+      const target = Number(Math.max(0.1, sec ?? state.currentTimeSec).toFixed(3));
+      const markInVal =
+        state.markInSec !== null && target <= state.markInSec
+          ? Number(Math.max(0, target - 5).toFixed(3))
+          : state.markInSec;
+      return { markInSec: markInVal, markOutSec: target };
     }),
 
   clearMarks: () => set({ markInSec: null, markOutSec: null }),

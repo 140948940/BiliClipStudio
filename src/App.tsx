@@ -8,6 +8,7 @@ import { SubtitleClipsSidebar } from './components/SubtitleClipsSidebar';
 import { TopNavBar } from './components/TopNavBar';
 import { VideoStage } from './components/VideoStage';
 import { VoiceprintLibraryView } from './components/VoiceprintLibraryView';
+import { triggerAutoRecordCheck } from './hooks/useAutoRecordMonitor';
 import { useStudioShortcuts } from './hooks/useStudioShortcuts';
 import { getTauriApiClient } from './services/tauriApi';
 import { useWorkspaceStore } from './stores/useWorkspaceStore';
@@ -74,7 +75,21 @@ export function App(): JSX.Element {
         ws.setBiliAuth(biliAuthRes.value);
       }
       if (roomsRes.status === 'fulfilled' && roomsRes.value.length > 0) {
-        ws.setLiveRooms(roomsRes.value);
+        // 合并而非全量覆盖，避免覆盖刚启动时由自动检测抢先进入 recording 状态的房间卡片
+        const existingMap = new Map(ws.liveRooms.map((r) => [r.roomId, r]));
+        const merged = roomsRes.value.map((remote) => {
+          const cur = existingMap.get(remote.roomId);
+          if (
+            cur &&
+            (cur.status === 'recording' || cur.status === 'reconnecting') &&
+            remote.status !== 'recording'
+          ) {
+            return cur;
+          }
+          return remote;
+        });
+        ws.setLiveRooms(merged);
+        triggerAutoRecordCheck();
       }
       if (clipsRes.status === 'fulfilled' && clipsRes.value.length > 0) {
         ws.setClips(clipsRes.value);

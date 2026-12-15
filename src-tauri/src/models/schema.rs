@@ -249,6 +249,8 @@ pub struct TimeshiftClipRequest {
     pub start_sec: f64,
     pub end_sec: f64,
     pub title: String,
+    #[serde(default)]
+    pub output_dir: Option<String>,
 }
 
 /// 无损切片结果。
@@ -359,13 +361,100 @@ pub struct BiliQrPollResult {
     pub auth: Option<BiliAuthStatus>,
 }
 
-/// 已注册到本地流媒体服务的本地视频素材信息。
+/// B 站当前登录 Cookie 实时在线有效性检测结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BiliCookieCheckResult {
+    pub valid: bool,
+    pub expired: bool,
+    pub message: String,
+    pub checked_at: String,
+    pub auth: BiliAuthStatus,
+}
+
+/// 已注册到本地流媒体服务的本地视频素材信息（含自动探测到的伴随弹幕/SC XML）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisteredLocalMedia {
     pub stream_url: String,
     pub title: String,
     pub video_path: String,
+    #[serde(default)]
+    pub danmaku_xml_path: Option<String>,
+    #[serde(default)]
+    pub danmaku_count: usize,
+    #[serde(default)]
+    pub super_chat_count: usize,
+}
+
+/// 单个弹幕/SC XML 文件的统计摘要。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DanmakuXmlSummary {
+    pub xml_path: String,
+    pub danmaku_count: usize,
+    pub super_chat_count: usize,
+    pub gift_count: usize,
+    pub guard_count: usize,
+}
+
+/// 供前端视频画布实时渲染预览使用的弹幕与 SC 全量事件数据集。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DanmakuOverlayData {
+    pub xml_path: String,
+    pub danmaku: Vec<LiveDanmakuEntry>,
+    pub super_chats: Vec<LiveSuperChatEntry>,
+}
+
+/// 多方案批量导出中的单个成片变体配置（纯视频 / 纯字幕 / 带弹幕 / 带 SC / 全量组合）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportVariantSpec {
+    pub variant_id: String,
+    pub label: String,
+    pub include_subtitles: bool,
+    pub include_danmaku: bool,
+    pub include_sc: bool,
+}
+
+/// 一次勾选多种方案同时批量导出视频的请求载荷。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiVariantExportRequest {
+    pub input_video_path: String,
+    pub output_dir: String,
+    pub base_name: String,
+    pub ass_content: String,
+    #[serde(default)]
+    pub danmaku_xml_path: Option<String>,
+    pub video_width: u32,
+    pub video_height: u32,
+    #[serde(default)]
+    pub preferred_encoder: Option<HardwareEncoder>,
+    #[serde(default)]
+    pub quality: Option<u32>,
+    pub variants: Vec<ExportVariantSpec>,
+}
+
+/// 单个方案的导出结果明细。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportVariantOutcome {
+    pub variant_id: String,
+    pub label: String,
+    pub output_video_path: String,
+    pub encoder_used: String,
+    pub file_size_bytes: u64,
+    pub elapsed_ms: u64,
+}
+
+/// 多方案批量导出总结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiVariantExportResult {
+    pub outcomes: Vec<ExportVariantOutcome>,
+    pub total_elapsed_ms: u64,
 }
 
 /// 应用内可下载的 AI 语音识别与声纹模型资产状态。

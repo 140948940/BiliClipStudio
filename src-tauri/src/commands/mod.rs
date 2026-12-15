@@ -4,14 +4,15 @@ use crate::core::bili_auth::{
     logged_out_status, persist_bili_auth, poll_bili_qr as core_poll_bili_qr, verify_bili_cookie,
 };
 use crate::core::danmaku::DanmakuRecorder;
+use crate::core::danmaku_ass::{inspect_danmaku_xml_file, load_danmaku_xml_overlay_data};
 use crate::core::ffmpeg::{
     detect_hardware_encoder as core_detect_encoder, resolve_ffmpeg_binary, run_burn_in_export,
-    run_lossless_clip,
+    run_lossless_clip, run_multi_variant_export,
 };
 use crate::core::live_recorder::{
     build_recording_file_prefix, build_recording_segment_filename, build_room_recording_dir,
     fetch_bilibili_room_info_with_cookie, prepare_fresh_hls_session,
-    record_flv_stream_to_disk_with_options, LiveRecordOptions,
+    record_flv_stream_to_disk_with_options, refresh_subscribed_rooms_status, LiveRecordOptions,
 };
 use crate::core::local_server::{
     default_system_font_dirs, ensure_browser_playable_mp4, register_local_media_with_playable,
@@ -23,21 +24,51 @@ use crate::core::model_downloader::{
 };
 use crate::core::task_manager::TaskManager;
 use crate::core::workspace_store::{
-    find_legacy_work_root, load_workspace_state, save_workspace_state,
+    build_stream_url_for_path, find_legacy_work_root, load_workspace_state,
+    normalize_user_dir_path, reveal_path_in_file_manager, save_workspace_state,
 };
 use crate::models::schema::{
     AiModelAssetStatus, AiTranscribeRequest, AiTranscribeResult, AiWorkerHealth, BiliAuthStatus,
-    BiliQrCodeSession, BiliQrPollResult, BurnInExportRequest, BurnInExportResult, ClipAsset,
-    DownloadModelRequest, EnrollSpeakerRequest, EnrolledSpeaker, HardwareEncoder,
-    ImportModelPackRequest, IpcErrorPayload, LiveEventsSnapshot, LiveRoomCard, LiveRoomStatus,
-    RegisteredLocalMedia, StartRecordingRequest, SystemFontItem, TaskProgressEvent,
-    TimeshiftClipRequest, TimeshiftClipResult, VoiceprintModelPack,
+    BiliCookieCheckResult, BiliQrCodeSession, BiliQrPollResult, BurnInExportRequest,
+    BurnInExportResult, ClipAsset, DanmakuOverlayData, DanmakuXmlSummary, DownloadModelRequest,
+    EnrollSpeakerRequest, EnrolledSpeaker, HardwareEncoder, ImportModelPackRequest,
+    IpcErrorPayload, LiveEventsSnapshot, LiveRoomCard, LiveRoomStatus, MultiVariantExportRequest,
+    MultiVariantExportResult, RegisteredLocalMedia, StartRecordingRequest, SystemFontItem,
+    TaskProgressEvent, TimeshiftClipRequest, TimeshiftClipResult, VoiceprintModelPack,
 };
 use reqwest::Client;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
+
+/// 单房间录制启动 RAII 互斥锁（对标 BililiveRecorder `recordStartLock`，杜绝并发自动/手动重复启动双录）。
+struct StartingRoomGuard {
+    set: Arc<Mutex<HashSet<u64>>>,
+    room_id: u64,
+}
+
+impl StartingRoomGuard {
+    fn try_acquire(set: &Arc<Mutex<HashSet<u64>>>, room_id: u64) -> Option<Self> {
+        let mut guard = set.lock().ok()?;
+        if guard.insert(room_id) {
+            Some(Self {
+                set: set.clone(),
+                room_id,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for StartingRoomGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            guard.remove(&self.room_id);
+        }
+    }
+}
 
 /// Tauri 运行时共享状态（命令层薄封装，全部核心算法位于无头 `core/` 中）。
 pub struct StudioAppState {
@@ -51,6 +82,7 @@ pub struct StudioAppState {
     pub workspace_state_file: PathBuf,
     pub font_dirs: Vec<PathBuf>,
     pub task_manager: TaskManager,
+    pub starting_rooms: Arc<Mutex<HashSet<u64>>>,
     pub rooms: Mutex<HashMap<u64, Arc<Mutex<LiveRoomCard>>>>,
     pub room_events: Mutex<HashMap<u64, Arc<Mutex<DanmakuRecorder>>>>,
     pub clips: Mutex<Vec<ClipAsset>>,
@@ -92,6 +124,7 @@ impl StudioAppState {
             workspace_state_file,
             font_dirs: default_system_font_dirs(),
             task_manager: TaskManager::new(),
+            starting_rooms: Arc::new(Mutex::new(HashSet::new())),
             rooms: Mutex::new(HashMap::new()),
             room_events: Mutex::new(HashMap::new()),
             clips: Mutex::new(Vec::new()),
@@ -188,6 +221,19 @@ pub async fn list_live_rooms(
         }
     }
     cards.sort_by_key(|c| c.room_id);
+    Ok(cards)
+}
+
+#[tauri::command]
+pub async fn refresh_live_rooms_status(
+    state: State<'_, StudioAppState>,
+) -> Result<Vec<LiveRoomCard>, IpcErrorPayload> {
+    let cookie = state.current_cookie();
+    let (cards, changed) =
+        refresh_subscribed_rooms_status(&state.rooms, cookie.as_deref()).await;
+    if changed {
+        state.persist_workspace();
+    }
     Ok(cards)
 }
 
@@ -335,6 +381,20 @@ pub async fn remove_clip(
             .unwrap_or(false);
         if (in_current_clips || in_legacy_clips) && clip_path.is_file() {
             let _ = std::fs::remove_file(&clip_path);
+            if let Some(xml) = clip.danmaku_xml_path.as_deref() {
+                let xml_p = PathBuf::from(xml);
+                if (xml_p.starts_with(&state.clips_root)
+                    || state
+                        .workspace_state_file
+                        .parent()
+                        .and_then(find_legacy_work_root)
+                        .map(|r| xml_p.starts_with(r.join("clips")))
+                        .unwrap_or(false))
+                    && xml_p.is_file()
+                {
+                    let _ = std::fs::remove_file(&xml_p);
+                }
+            }
         }
         if let Ok(mut media_guard) = state.local_media.lock() {
             media_guard.retain(|_, p| p != &clip_path);
@@ -351,6 +411,33 @@ pub async fn start_recording(
     state: State<'_, StudioAppState>,
     req: StartRecordingRequest,
 ) -> Result<LiveRoomCard, IpcErrorPayload> {
+    // 1. 若该房间已在录制/重连中，幂等返回当前卡片（防止启动即检与手动点击竞态杀死已有录制）
+    if let Some(existing_arc) = state.rooms.lock().ok().and_then(|g| g.get(&req.room_id).cloned()) {
+        if let Ok(card) = existing_arc.lock() {
+            if matches!(
+                card.status,
+                LiveRoomStatus::Recording | LiveRoomStatus::Reconnecting
+            ) && card.recording_task_id.is_some()
+            {
+                return Ok(card.clone());
+            }
+        }
+    }
+
+    // 2. 获取单房间启动互斥锁，避免并发重复查询与双录同一文件
+    let Some(_start_guard) = StartingRoomGuard::try_acquire(&state.starting_rooms, req.room_id) else {
+        if let Some(existing_arc) = state.rooms.lock().ok().and_then(|g| g.get(&req.room_id).cloned()) {
+            if let Ok(card) = existing_arc.lock() {
+                return Ok(card.clone());
+            }
+        }
+        return Err(IpcErrorPayload::new(
+            "ROOM_ALREADY_STARTING",
+            "该直播间正在启动录制，请勿重复操作",
+            None,
+        ));
+    };
+
     let cookie = state.current_cookie();
     let info = fetch_bilibili_room_info_with_cookie(
         &state.http_client,
@@ -359,15 +446,47 @@ pub async fn start_recording(
         req.qn,
     )
     .await
-            .map_err(|e| {
-                IpcErrorPayload::new("ROOM_QUERY_FAILED", "获取直播间信息失败", Some(e.to_string()))
-            })?;
+    .map_err(|e| {
+        let detail = e.to_string();
+        if detail.contains("ROOM_ENCRYPTED") {
+            IpcErrorPayload::new("ROOM_ENCRYPTED", "目标直播间已加密，无法获取直播流", Some(detail))
+        } else if detail.contains("ROOM_RATE_LIMITED") {
+            IpcErrorPayload::new("ROOM_RATE_LIMITED", "B 站接口触发 412 风控限流，请稍后再试", Some(detail))
+        } else {
+            IpcErrorPayload::new("ROOM_QUERY_FAILED", "获取直播间信息失败", Some(detail))
+        }
+    })?;
+
+    // 若真实房间号已在录制中（短号映射场景），幂等返回
+    if let Some(real_arc) = state
+        .rooms
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&info.real_room_id).cloned())
+    {
+        if let Ok(card) = real_arc.lock() {
+            if matches!(
+                card.status,
+                LiveRoomStatus::Recording | LiveRoomStatus::Reconnecting
+            ) && card.recording_task_id.is_some()
+            {
+                return Ok(card.clone());
+            }
+        }
+    }
 
     let stream_url = info.flv_url.ok_or_else(|| {
         IpcErrorPayload::new("ROOM_OFFLINE", "目标直播间当前未开播或暂无可用直播流", None)
     })?;
 
-    // 若该房间已有进行中的旧录制任务，先优雅取消再开启全新会话（避免嵌套锁）
+    // 短号映射去重：若用户以短号订阅，启动时清理旧短号键避免出现重复卡片
+    if req.room_id != info.real_room_id {
+        if let Ok(mut guard) = state.rooms.lock() {
+            guard.remove(&req.room_id);
+        }
+    }
+
+    // 若该房间已有残留旧录制任务，先优雅取消再开启全新会话（避免嵌套锁）
     let prev_arc = state.rooms.lock().ok().and_then(|g| g.get(&info.real_room_id).cloned());
     if let Some(prev_arc) = prev_arc {
         if let Ok(mut prev_card) = prev_arc.lock() {
@@ -385,8 +504,8 @@ pub async fn start_recording(
 
     let base_root = req
         .output_dir
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
+        .as_deref()
+        .and_then(normalize_user_dir_path)
         .unwrap_or_else(|| state.recordings_root.clone());
     let output_dir = build_room_recording_dir(&base_root, &info.anchor_name, info.real_room_id);
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
@@ -458,6 +577,7 @@ pub async fn start_recording(
         }
     });
 
+    let token_status = token.clone();
     tokio::spawn(async move {
         let res = record_flv_stream_to_disk_with_options(
             client,
@@ -479,7 +599,11 @@ pub async fn start_recording(
         manager.complete(&task_id_clone);
         if let Ok(mut c) = room_arc.lock() {
             c.status = if res.is_ok() {
-                LiveRoomStatus::Live
+                if token_status.is_cancelled() {
+                    LiveRoomStatus::Live
+                } else {
+                    LiveRoomStatus::Offline
+                }
             } else {
                 LiveRoomStatus::Error
             };
@@ -554,11 +678,24 @@ pub async fn export_lossless_clip(
 
     let ffmpeg = resolve_ffmpeg_binary();
     let server_url = state.current_server_url();
-    let result = run_lossless_clip(&ffmpeg, &req, &state.clips_root, &server_url, token).await;
+    let target_clips_dir = req
+        .output_dir
+        .as_deref()
+        .and_then(normalize_user_dir_path)
+        .unwrap_or_else(|| state.clips_root.clone());
+    let result = run_lossless_clip(&ffmpeg, &req, &target_clips_dir, &server_url, token).await;
     state.task_manager.complete(&task_id);
 
     match result {
-        Ok(res) => {
+        Ok(mut res) => {
+            if target_clips_dir != state.clips_root {
+                res.clip.stream_url = build_stream_url_for_path(
+                    std::path::Path::new(&res.clip.video_path),
+                    &state.clips_root,
+                    &state.local_media,
+                    &server_url,
+                );
+            }
             if let Ok(mut guard) = state.clips.lock() {
                 guard.insert(0, res.clip.clone());
             }
@@ -794,6 +931,102 @@ pub async fn export_burn_in_video(
 }
 
 #[tauri::command]
+pub async fn inspect_danmaku_xml(xml_path: String) -> Result<DanmakuXmlSummary, IpcErrorPayload> {
+    inspect_danmaku_xml_file(std::path::Path::new(&xml_path)).map_err(|e| {
+        IpcErrorPayload::new("DANMAKU_XML_READ_FAILED", "解析弹幕/SC XML 文件失败", Some(e.to_string()))
+    })
+}
+
+#[tauri::command]
+pub async fn load_danmaku_xml_events(
+    xml_path: String,
+) -> Result<DanmakuOverlayData, IpcErrorPayload> {
+    load_danmaku_xml_overlay_data(std::path::Path::new(&xml_path)).map_err(|e| {
+        IpcErrorPayload::new(
+            "DANMAKU_XML_LOAD_FAILED",
+            "加载弹幕/SC 预览数据失败",
+            Some(e.to_string()),
+        )
+    })
+}
+
+#[tauri::command]
+pub async fn export_multi_variant_video(
+    app: AppHandle,
+    state: State<'_, StudioAppState>,
+    req: MultiVariantExportRequest,
+) -> Result<MultiVariantExportResult, IpcErrorPayload> {
+    let task_id = format!("multi-export-{}", uuid::Uuid::new_v4().simple());
+    let token = state.task_manager.register(&task_id);
+    emit_progress(
+        &app,
+        TaskProgressEvent {
+            task_id: task_id.clone(),
+            kind: "burn-in".to_string(),
+            stage: format!("正在批量导出 {} 种成片方案（纯视频/字幕/弹幕/SC）", req.variants.len()),
+            percent: 15.0,
+            done: false,
+            error: None,
+        },
+    );
+
+    let ffmpeg = resolve_ffmpeg_binary();
+    let primary_font_dir = state.font_dirs.last().map(|p| p.as_path());
+    let mut effective_req = req;
+    let resolved_dir = normalize_user_dir_path(&effective_req.output_dir)
+        .unwrap_or_else(|| state.clips_root.clone());
+    effective_req.output_dir = resolved_dir.to_string_lossy().to_string();
+    let result = run_multi_variant_export(&ffmpeg, &effective_req, primary_font_dir, token).await;
+    state.task_manager.complete(&task_id);
+
+    match result {
+        Ok(res) => {
+            emit_progress(
+                &app,
+                TaskProgressEvent {
+                    task_id,
+                    kind: "burn-in".to_string(),
+                    stage: format!("{} 种方案批量导出完成", res.outcomes.len()),
+                    percent: 100.0,
+                    done: true,
+                    error: None,
+                },
+            );
+            Ok(res)
+        }
+        Err(err) => {
+            emit_progress(
+                &app,
+                TaskProgressEvent {
+                    task_id,
+                    kind: "burn-in".to_string(),
+                    stage: "多方案批量导出失败".to_string(),
+                    percent: 100.0,
+                    done: true,
+                    error: Some(err.to_string()),
+                },
+            );
+            Err(IpcErrorPayload::new(
+                "MULTI_EXPORT_FAILED",
+                "多方案批量压制导出失败",
+                Some(err.to_string()),
+            ))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn reveal_in_explorer(path: String) -> Result<(), IpcErrorPayload> {
+    reveal_path_in_file_manager(&path).map_err(|e| {
+        IpcErrorPayload::new(
+            "REVEAL_EXPLORER_FAILED",
+            "无法在资源管理器中打开该路径",
+            Some(e.to_string()),
+        )
+    })
+}
+
+#[tauri::command]
 pub async fn cancel_task(
     state: State<'_, StudioAppState>,
     task_id: String,
@@ -831,6 +1064,9 @@ pub async fn register_local_video(
             .find(|c| c.video_path.eq_ignore_ascii_case(&reg.video_path))
         {
             existing.stream_url = reg.stream_url.clone();
+            if existing.danmaku_xml_path.is_none() {
+                existing.danmaku_xml_path = reg.danmaku_xml_path.clone();
+            }
         } else {
             guard.insert(
                 0,
@@ -845,7 +1081,7 @@ pub async fn register_local_video(
                     height: 1080,
                     fps: 60.0,
                     has_subtitles: false,
-                    danmaku_xml_path: None,
+                    danmaku_xml_path: reg.danmaku_xml_path.clone(),
                     created_at: chrono::Utc::now().to_rfc3339(),
                 },
             );
@@ -928,6 +1164,58 @@ pub async fn logout_bili(
     }
     clear_persisted_bili_auth(&state.bili_auth_file);
     Ok(logged_out_status())
+}
+
+#[tauri::command]
+pub async fn check_bili_cookie_valid(
+    state: State<'_, StudioAppState>,
+) -> Result<BiliCookieCheckResult, IpcErrorPayload> {
+    let checked_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let Some(cookie) = state.current_cookie() else {
+        return Ok(BiliCookieCheckResult {
+            valid: false,
+            expired: false,
+            message: "当前尚未登录 B 站账号".to_string(),
+            checked_at,
+            auth: logged_out_status(),
+        });
+    };
+    let check_client = Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .unwrap_or_else(|_| state.http_client.clone());
+    let status = verify_bili_cookie(&check_client, &cookie)
+        .await
+        .map_err(|e| {
+            IpcErrorPayload::new(
+                "BILI_COOKIE_CHECK_NETWORK_ERROR",
+                "连接 B 站服务器检测登录态失败，请检查网络",
+                Some(e.to_string()),
+            )
+        })?;
+    if status.logged_in {
+        let _ = persist_bili_auth(&state.bili_auth_file, &cookie, &status);
+        Ok(BiliCookieCheckResult {
+            valid: true,
+            expired: false,
+            message: format!(
+                "Cookie 有效，登录正常（{} · {}）",
+                status.uname.as_deref().unwrap_or("已登录"),
+                if status.vip_status == 1 { "大会员/原画" } else { "原画就绪" }
+            ),
+            checked_at,
+            auth: status,
+        })
+    } else {
+        Ok(BiliCookieCheckResult {
+            valid: false,
+            expired: true,
+            message: "当前保存的 B 站 Cookie 已过期或已失效，请重新扫码或更新 Cookie".to_string(),
+            checked_at,
+            auth: logged_out_status(),
+        })
+    }
 }
 
 #[tauri::command]

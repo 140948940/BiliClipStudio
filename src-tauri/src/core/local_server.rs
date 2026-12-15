@@ -3,18 +3,26 @@ use crate::core::bili_auth::{
     persist_bili_auth, poll_bili_qr, verify_bili_cookie,
 };
 use crate::core::danmaku::{md5_hex, DanmakuRecorder};
-use crate::core::ffmpeg::{configure_no_window, resolve_ffmpeg_binary, run_lossless_clip};
+use crate::core::danmaku_ass::{
+    detect_sidecar_danmaku_xml, inspect_danmaku_xml_file, load_danmaku_xml_overlay_data,
+};
+use crate::core::ffmpeg::{
+    configure_no_window, resolve_ffmpeg_binary, run_lossless_clip, run_multi_variant_export,
+};
 use crate::core::font_scanner::{find_font_file_by_name, scan_all_system_fonts};
 use crate::core::live_recorder::{
     build_recording_file_prefix, build_recording_segment_filename, build_room_recording_dir,
     fetch_bilibili_room_info_with_cookie, prepare_fresh_hls_session,
-    record_flv_stream_to_disk_with_options, LiveRecordOptions,
+    record_flv_stream_to_disk_with_options, refresh_subscribed_rooms_status, LiveRecordOptions,
 };
 use crate::core::task_manager::TaskManager;
+use crate::core::workspace_store::{
+    build_stream_url_for_path, normalize_user_dir_path, reveal_path_in_file_manager,
+};
 use crate::models::schema::{
-    ClipAsset, IpcErrorPayload, LiveEventsSnapshot, LiveRoomCard, LiveRoomStatus,
-    RegisteredLocalMedia, StartRecordingRequest, SystemFontItem, TimeshiftClipRequest,
-    TimeshiftClipResult,
+    BiliCookieCheckResult, ClipAsset, IpcErrorPayload, LiveEventsSnapshot, LiveRoomCard,
+    LiveRoomStatus, MultiVariantExportRequest, RegisteredLocalMedia, StartRecordingRequest,
+    SystemFontItem, TimeshiftClipRequest, TimeshiftClipResult,
 };
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -23,7 +31,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use reqwest::Client;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -39,6 +47,7 @@ pub struct LocalServerState {
     pub recordings_root: PathBuf,
     pub font_dirs: Vec<PathBuf>,
     pub task_manager: TaskManager,
+    pub starting_rooms: Arc<Mutex<HashSet<u64>>>,
     pub http_client: Client,
     pub rooms: Mutex<HashMap<u64, Arc<Mutex<LiveRoomCard>>>>,
     pub room_events: Mutex<HashMap<u64, Arc<Mutex<DanmakuRecorder>>>>,
@@ -96,6 +105,7 @@ impl LocalServerState {
             recordings_root,
             font_dirs,
             task_manager: TaskManager::new(),
+            starting_rooms: Arc::new(Mutex::new(HashSet::new())),
             http_client: Client::new(),
             rooms: Mutex::new(HashMap::new()),
             room_events: Mutex::new(HashMap::new()),
@@ -249,10 +259,26 @@ pub fn register_local_media_with_playable(
         .and_then(|s| s.to_str())
         .unwrap_or("本地视频")
         .to_string();
+    let (danmaku_xml_path, danmaku_count, super_chat_count) =
+        if let Some(xml_p) = detect_sidecar_danmaku_xml(original_path) {
+            match inspect_danmaku_xml_file(&xml_p) {
+                Ok(summary) => (
+                    Some(summary.xml_path),
+                    summary.danmaku_count,
+                    summary.super_chat_count,
+                ),
+                Err(_) => (Some(xml_p.to_string_lossy().to_string()), 0, 0),
+            }
+        } else {
+            (None, 0, 0)
+        };
     Ok(RegisteredLocalMedia {
         stream_url: format!("{base_url}/media/{token}"),
         title,
         video_path: original_path.to_string_lossy().to_string(),
+        danmaku_xml_path,
+        danmaku_count,
+        super_chat_count,
     })
 }
 
@@ -317,6 +343,7 @@ pub fn build_local_router(state: Arc<LocalServerState>) -> Router {
         .route("/api/workspace", get(handle_workspace_info))
         .route("/api/fonts", get(handle_list_fonts))
         .route("/api/live/rooms", get(handle_list_rooms))
+        .route("/api/live/rooms/refresh", post(handle_refresh_rooms))
         .route("/api/live/rooms/{room_id}", delete(handle_remove_room))
         .route("/api/live/rooms/{room_id}/events", get(handle_get_room_events))
         .route("/api/live/subscribe", post(handle_subscribe_room))
@@ -326,7 +353,12 @@ pub fn build_local_router(state: Arc<LocalServerState>) -> Router {
         .route("/api/clips", get(handle_list_clips))
         .route("/api/clips/{clip_id}", delete(handle_remove_clip))
         .route("/api/media/register", post(handle_register_local_media))
+        .route("/api/danmaku/inspect", post(handle_inspect_danmaku_xml))
+        .route("/api/danmaku/events", post(handle_load_danmaku_xml_events))
+        .route("/api/export/multi", post(handle_export_multi_variant))
+        .route("/api/fs/reveal", post(handle_reveal_in_explorer))
         .route("/api/bili/status", get(handle_bili_status))
+        .route("/api/bili/check", post(handle_bili_cookie_check))
         .route("/api/bili/qr/generate", post(handle_bili_qr_generate))
         .route("/api/bili/qr/poll", post(handle_bili_qr_poll))
         .route("/api/bili/cookie", post(handle_bili_cookie_login))
@@ -368,6 +400,14 @@ async fn handle_list_rooms(State(state): State<Arc<LocalServerState>>) -> Json<V
     }
     out.sort_by_key(|r| r.room_id);
     Json(out)
+}
+
+async fn handle_refresh_rooms(
+    State(state): State<Arc<LocalServerState>>,
+) -> Json<Vec<LiveRoomCard>> {
+    let cookie = state.current_cookie();
+    let (cards, _) = refresh_subscribed_rooms_status(&state.rooms, cookie.as_deref()).await;
+    Json(cards)
 }
 
 async fn handle_list_clips(State(state): State<Arc<LocalServerState>>) -> Json<Vec<ClipAsset>> {
@@ -459,6 +499,44 @@ async fn handle_start_recording(
     State(state): State<Arc<LocalServerState>>,
     Json(req): Json<StartRecordingRequest>,
 ) -> Response {
+    if let Some(existing_arc) = state.rooms.lock().ok().and_then(|g| g.get(&req.room_id).cloned()) {
+        if let Ok(card) = existing_arc.lock() {
+            if matches!(
+                card.status,
+                LiveRoomStatus::Recording | LiveRoomStatus::Reconnecting
+            ) && card.recording_task_id.is_some()
+            {
+                return Json(card.clone()).into_response();
+            }
+        }
+    }
+    let acquired = state
+        .starting_rooms
+        .lock()
+        .map(|mut g| g.insert(req.room_id))
+        .unwrap_or(false);
+    if !acquired {
+        if let Some(existing_arc) = state.rooms.lock().ok().and_then(|g| g.get(&req.room_id).cloned()) {
+            if let Ok(card) = existing_arc.lock() {
+                return Json(card.clone()).into_response();
+            }
+        }
+        return (
+            StatusCode::CONFLICT,
+            Json(IpcErrorPayload::new("ROOM_ALREADY_STARTING", "该直播间正在启动录制", None)),
+        )
+            .into_response();
+    }
+    struct ReleaseGuard(Arc<Mutex<HashSet<u64>>>, u64);
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            if let Ok(mut g) = self.0.lock() {
+                g.remove(&self.1);
+            }
+        }
+    }
+    let _release_guard = ReleaseGuard(state.starting_rooms.clone(), req.room_id);
+
     let cookie = state.current_cookie();
     let info = match fetch_bilibili_room_info_with_cookie(
         &state.http_client,
@@ -469,17 +547,27 @@ async fn handle_start_recording(
     .await {
         Ok(v) => v,
         Err(err) => {
+            let detail = err.to_string();
+            let code = if detail.contains("ROOM_ENCRYPTED") {
+                "ROOM_ENCRYPTED"
+            } else if detail.contains("ROOM_RATE_LIMITED") {
+                "ROOM_RATE_LIMITED"
+            } else {
+                "ROOM_QUERY_FAILED"
+            };
             return (
                 StatusCode::BAD_REQUEST,
-                Json(IpcErrorPayload::new(
-                    "ROOM_QUERY_FAILED",
-                    "查询直播间信息失败",
-                    Some(err.to_string()),
-                )),
+                Json(IpcErrorPayload::new(code, "查询直播间信息失败", Some(detail))),
             )
                 .into_response();
         }
     };
+
+    if req.room_id != info.real_room_id {
+        if let Ok(mut guard) = state.rooms.lock() {
+            guard.remove(&req.room_id);
+        }
+    }
 
     let Some(flv_url) = info.flv_url else {
         return (
@@ -495,8 +583,8 @@ async fn handle_start_recording(
 
     let base_root = req
         .output_dir
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
+        .as_deref()
+        .and_then(normalize_user_dir_path)
         .unwrap_or_else(|| state.recordings_root.clone());
     let output_dir = build_room_recording_dir(&base_root, &info.anchor_name, info.real_room_id);
     let (session_id, hls_room_dir) = prepare_fresh_hls_session(&state.hls_root, info.real_room_id);
@@ -547,6 +635,7 @@ async fn handle_start_recording(
     let manager = state.task_manager.clone();
     let record_cookie = cookie.clone();
     let record_qn = req.qn;
+    let token_status = token.clone();
     tokio::spawn(async move {
         let res = record_flv_stream_to_disk_with_options(
             client,
@@ -568,7 +657,11 @@ async fn handle_start_recording(
         manager.complete(&task_id);
         if let Ok(mut c) = room_arc.lock() {
             c.status = if res.is_ok() {
-                LiveRoomStatus::Live
+                if token_status.is_cancelled() {
+                    LiveRoomStatus::Live
+                } else {
+                    LiveRoomStatus::Offline
+                }
             } else {
                 LiveRoomStatus::Error
             };
@@ -636,8 +729,21 @@ async fn handle_export_clip(
     let token = state
         .task_manager
         .register(format!("clip-{}", uuid::Uuid::new_v4().simple()));
-    match run_lossless_clip(&ffmpeg, &req, &state.clips_root, &state.base_url, token).await {
-        Ok(res) => {
+    let target_clips_dir = req
+        .output_dir
+        .as_deref()
+        .and_then(normalize_user_dir_path)
+        .unwrap_or_else(|| state.clips_root.clone());
+    match run_lossless_clip(&ffmpeg, &req, &target_clips_dir, &state.base_url, token).await {
+        Ok(mut res) => {
+            if target_clips_dir != state.clips_root {
+                res.clip.stream_url = build_stream_url_for_path(
+                    Path::new(&res.clip.video_path),
+                    &state.clips_root,
+                    &state.local_media,
+                    &state.base_url,
+                );
+            }
             if let Ok(mut list) = state.clips.lock() {
                 list.insert(0, res.clip.clone());
             }
@@ -750,6 +856,12 @@ struct RegisterMediaPayload {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct InspectXmlPayload {
+    xml_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct QrPollPayload {
     qrcode_key: String,
 }
@@ -784,6 +896,83 @@ async fn handle_register_local_media(
             Json(IpcErrorPayload::new(
                 "LOCAL_MEDIA_NOT_FOUND",
                 "本地视频注册失败",
+                Some(err.to_string()),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_inspect_danmaku_xml(Json(payload): Json<InspectXmlPayload>) -> Response {
+    match inspect_danmaku_xml_file(Path::new(&payload.xml_path)) {
+        Ok(summary) => Json(summary).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(IpcErrorPayload::new(
+                "DANMAKU_XML_READ_FAILED",
+                "解析弹幕 XML 失败",
+                Some(err.to_string()),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_load_danmaku_xml_events(Json(payload): Json<InspectXmlPayload>) -> Response {
+    match load_danmaku_xml_overlay_data(Path::new(&payload.xml_path)) {
+        Ok(data) => Json(data).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(IpcErrorPayload::new(
+                "DANMAKU_XML_LOAD_FAILED",
+                "加载弹幕/SC 预览数据失败",
+                Some(err.to_string()),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevealPathPayload {
+    path: String,
+}
+
+async fn handle_export_multi_variant(
+    State(state): State<Arc<LocalServerState>>,
+    Json(mut req): Json<MultiVariantExportRequest>,
+) -> Response {
+    let ffmpeg = resolve_ffmpeg_binary();
+    let token = state
+        .task_manager
+        .register(format!("multi-export-{}", uuid::Uuid::new_v4().simple()));
+    let primary_font_dir = state.font_dirs.last().map(|p| p.as_path());
+    let resolved_dir = normalize_user_dir_path(&req.output_dir)
+        .unwrap_or_else(|| state.clips_root.clone());
+    req.output_dir = resolved_dir.to_string_lossy().to_string();
+    match run_multi_variant_export(&ffmpeg, &req, primary_font_dir, token).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(IpcErrorPayload::new(
+                "MULTI_EXPORT_FAILED",
+                "多方案批量压制导出失败",
+                Some(err.to_string()),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_reveal_in_explorer(Json(payload): Json<RevealPathPayload>) -> Response {
+    match reveal_path_in_file_manager(&payload.path) {
+        Ok(()) => Json(serde_json::json!({ "opened": true })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(IpcErrorPayload::new(
+                "REVEAL_EXPLORER_FAILED",
+                "无法在资源管理器中打开该路径",
                 Some(err.to_string()),
             )),
         )
@@ -993,6 +1182,53 @@ async fn handle_bili_logout(State(state): State<Arc<LocalServerState>>) -> Respo
     }
     clear_persisted_bili_auth(&state.bili_auth_file);
     Json(logged_out_status()).into_response()
+}
+
+async fn handle_bili_cookie_check(State(state): State<Arc<LocalServerState>>) -> Response {
+    let checked_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let Some(cookie) = state.current_cookie() else {
+        return Json(BiliCookieCheckResult {
+            valid: false,
+            expired: false,
+            message: "当前尚未登录 B 站账号".to_string(),
+            checked_at,
+            auth: logged_out_status(),
+        })
+        .into_response();
+    };
+    match verify_bili_cookie(&state.http_client, &cookie).await {
+        Ok(status) if status.logged_in => {
+            let _ = persist_bili_auth(&state.bili_auth_file, &cookie, &status);
+            Json(BiliCookieCheckResult {
+                valid: true,
+                expired: false,
+                message: format!(
+                    "Cookie 有效，登录正常（{}）",
+                    status.uname.as_deref().unwrap_or("已登录")
+                ),
+                checked_at,
+                auth: status,
+            })
+            .into_response()
+        }
+        Ok(_) => Json(BiliCookieCheckResult {
+            valid: false,
+            expired: true,
+            message: "当前保存的 B 站 Cookie 已过期或已失效，请重新扫码或更新 Cookie".to_string(),
+            checked_at,
+            auth: logged_out_status(),
+        })
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(IpcErrorPayload::new(
+                "BILI_COOKIE_CHECK_NETWORK_ERROR",
+                "连接 B 站服务器检测登录态失败",
+                Some(err.to_string()),
+            )),
+        )
+            .into_response(),
+    }
 }
 
 async fn handle_remove_room(

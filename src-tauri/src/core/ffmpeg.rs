@@ -1,8 +1,12 @@
+use crate::core::danmaku_ass::{
+    detect_sidecar_danmaku_xml, merge_ass_with_danmaku_sc, slice_danmaku_xml_file,
+};
 use crate::core::live_recorder::sanitize_filename_segment;
 use crate::core::task_manager::TempDirGuard;
+use crate::core::workspace_store::normalize_user_dir_path;
 use crate::models::schema::{
-    BurnInExportRequest, BurnInExportResult, ClipAsset, HardwareEncoder, TimeshiftClipRequest,
-    TimeshiftClipResult,
+    BurnInExportRequest, BurnInExportResult, ClipAsset, ExportVariantOutcome, HardwareEncoder,
+    MultiVariantExportRequest, MultiVariantExportResult, TimeshiftClipRequest, TimeshiftClipResult,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -201,10 +205,23 @@ pub async fn run_lossless_clip(
 
     let duration_sec = (req.end_sec - req.start_sec).max(0.05);
     let encoded_name = percent_encode_path_segment(&file_name);
+
+    // 若源录播同目录存在伴随弹幕/SC XML，则同步按 [start_sec, end_sec] 精准裁切并归零时间戳带入字幕工作台
+    let sliced_xml_path = if let Some(src_xml) = detect_sidecar_danmaku_xml(Path::new(&req.input_path)) {
+        let dest_xml = clips_dir.join(format!("{title_slug}_{short_id}_danmaku.xml"));
+        if slice_danmaku_xml_file(&src_xml, req.start_sec, req.end_sec, &dest_xml).is_ok() {
+            Some(dest_xml.to_string_lossy().to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let clip = ClipAsset {
         clip_id,
         title: req.title.clone(),
-        room_id: Some(req.room_id),
+        room_id: if req.room_id > 0 { Some(req.room_id) } else { None },
         video_path: output_str,
         stream_url: format!("{local_server_url}/clips/{encoded_name}"),
         duration_sec,
@@ -212,7 +229,7 @@ pub async fn run_lossless_clip(
         height: 1080,
         fps: 60.0,
         has_subtitles: false,
-        danmaku_xml_path: None,
+        danmaku_xml_path: sliced_xml_path,
         created_at: chrono::Utc::now().to_rfc3339(),
     };
 
@@ -296,6 +313,109 @@ pub async fn run_burn_in_export(
         encoder_used: used_encoder,
         file_size_bytes,
         elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// 批量导出多种视频配置方案（支持纯视频无损版、纯字幕版、带弹幕、带 SC、弹幕+SC 全量版同时一键生成）。
+pub async fn run_multi_variant_export(
+    ffmpeg_bin: &Path,
+    req: &MultiVariantExportRequest,
+    fonts_dir: Option<&Path>,
+    cancel: CancellationToken,
+) -> Result<MultiVariantExportResult> {
+    if req.variants.is_empty() {
+        bail!("请至少选择一种导出方案");
+    }
+    let total_started = Instant::now();
+    let out_dir = normalize_user_dir_path(&req.output_dir)
+        .ok_or_else(|| anyhow!("导出输出目录为空，请指定有效的文件夹路径"))?;
+    std::fs::create_dir_all(&out_dir)?;
+
+    let base_slug = sanitize_filename_segment(&req.base_name, "biliclip_export");
+    let effective_xml = req
+        .danmaku_xml_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| detect_sidecar_danmaku_xml(Path::new(&req.input_video_path)));
+
+    let mut outcomes = Vec::with_capacity(req.variants.len());
+    for variant in &req.variants {
+        if cancel.is_cancelled() {
+            bail!("多方案批量导出已被取消");
+        }
+        let var_started = Instant::now();
+        let label_slug = sanitize_filename_segment(&variant.label, &variant.variant_id);
+        let output_path = out_dir.join(format!("{base_slug}_{label_slug}.mp4"));
+        let output_str = output_path.to_string_lossy().to_string();
+
+        if !variant.include_subtitles && !variant.include_danmaku && !variant.include_sc {
+            // 纯视频版：直接执行零画质损耗的 -c copy 转封装，秒级完成
+            let copy_args = vec![
+                "-y".to_string(),
+                "-hide_banner".to_string(),
+                "-loglevel".to_string(),
+                "error".to_string(),
+                "-i".to_string(),
+                req.input_video_path.clone(),
+                "-map".to_string(),
+                "0:v:0".to_string(),
+                "-map".to_string(),
+                "0:a:0?".to_string(),
+                "-c".to_string(),
+                "copy".to_string(),
+                "-movflags".to_string(),
+                "+faststart".to_string(),
+                output_str.clone(),
+            ];
+            run_cancellable_ffmpeg(ffmpeg_bin, &copy_args, cancel.clone()).await?;
+            let file_size_bytes = std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
+            outcomes.push(ExportVariantOutcome {
+                variant_id: variant.variant_id.clone(),
+                label: variant.label.clone(),
+                output_video_path: output_str,
+                encoder_used: "copy".to_string(),
+                file_size_bytes,
+                elapsed_ms: var_started.elapsed().as_millis() as u64,
+            });
+            continue;
+        }
+
+        let merged_ass = merge_ass_with_danmaku_sc(
+            &req.ass_content,
+            effective_xml.as_deref(),
+            variant.include_subtitles,
+            variant.include_danmaku,
+            variant.include_sc,
+            req.video_width,
+            req.video_height,
+        )?;
+        let burn_req = BurnInExportRequest {
+            input_video_path: req.input_video_path.clone(),
+            ass_content: merged_ass,
+            output_video_path: output_str,
+            preferred_encoder: req.preferred_encoder,
+            quality: req.quality,
+        };
+        let burn_res = run_burn_in_export(ffmpeg_bin, &burn_req, fonts_dir, cancel.clone()).await?;
+        let encoder_name = serde_json::to_value(burn_res.encoder_used)
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| "libx264".to_string());
+        outcomes.push(ExportVariantOutcome {
+            variant_id: variant.variant_id.clone(),
+            label: variant.label.clone(),
+            output_video_path: burn_res.output_video_path,
+            encoder_used: encoder_name,
+            file_size_bytes: burn_res.file_size_bytes,
+            elapsed_ms: burn_res.elapsed_ms,
+        });
+    }
+
+    Ok(MultiVariantExportResult {
+        outcomes,
+        total_elapsed_ms: total_started.elapsed().as_millis() as u64,
     })
 }
 

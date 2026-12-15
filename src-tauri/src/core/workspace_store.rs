@@ -1,3 +1,4 @@
+use crate::core::danmaku_ass::detect_sidecar_danmaku_xml;
 use crate::core::local_server::{needs_browser_mp4_remux, preview_cache_mp4_path};
 use crate::models::schema::{ClipAsset, LiveRoomCard, LiveRoomStatus};
 use serde::{Deserialize, Serialize};
@@ -122,6 +123,10 @@ pub fn load_workspace_state(
             continue;
         }
         clip.stream_url = build_stream_url_for_path(&p, clips_root, local_media, base_url);
+        if clip.danmaku_xml_path.is_none() {
+            clip.danmaku_xml_path =
+                detect_sidecar_danmaku_xml(&p).map(|xp| xp.to_string_lossy().to_string());
+        }
         valid_clips.push(clip);
     }
 
@@ -174,7 +179,8 @@ pub fn load_workspace_state(
                 height: 1080,
                 fps: 60.0,
                 has_subtitles: false,
-                danmaku_xml_path: None,
+                danmaku_xml_path: detect_sidecar_danmaku_xml(&path)
+                    .map(|xp| xp.to_string_lossy().to_string()),
                 created_at: chrono::Utc::now().to_rfc3339(),
             });
         }
@@ -217,4 +223,97 @@ pub fn build_stream_url_for_path(
         guard.insert(token.clone(), serve_path);
     }
     format!("{base_url}/media/{token}")
+}
+
+/// 规范化用户输入的输出目录路径（剔除首尾空格与引号，并修正 Windows 盘符如 `D:` -> `D:\`）。
+pub fn normalize_user_dir_path(raw: &str) -> Option<PathBuf> {
+    let cleaned = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let bytes = cleaned.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Some(PathBuf::from(format!("{cleaned}\\")));
+        }
+    }
+    Some(PathBuf::from(cleaned))
+}
+
+/// 去除 Windows `\\?\` 扩展路径前缀并规范分隔符，便于传给 `explorer.exe /select`。
+pub fn format_path_for_explorer(path: &Path) -> String {
+    let raw = path.to_string_lossy().to_string();
+    #[cfg(target_os = "windows")]
+    {
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        stripped.replace('/', "\\")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        raw
+    }
+}
+
+/// 在系统文件管理器（Windows Explorer / macOS Finder / Linux xdg-open）中打开并高亮选中目标文件或目录。
+pub fn reveal_path_in_file_manager(raw_path: &str) -> anyhow::Result<()> {
+    let trimmed = raw_path.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("目标路径为空，无法打开资源管理器");
+    }
+    let path = PathBuf::from(trimmed);
+    let target = if path.exists() {
+        path
+    } else if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+        parent.to_path_buf()
+    } else {
+        anyhow::bail!("文件或目录不存在: {}", path.display());
+    };
+
+    let resolved = std::fs::canonicalize(&target).unwrap_or(target);
+    let display_path = format_path_for_explorer(&resolved);
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if resolved.is_file() {
+            cmd.raw_arg(format!("/select,\"{display_path}\""));
+        } else {
+            cmd.arg(&display_path);
+        }
+        cmd.spawn()
+            .map_err(|e| anyhow::anyhow!("启动 Windows 资源管理器失败: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if resolved.is_file() {
+            cmd.arg("-R").arg(&display_path);
+        } else {
+            cmd.arg(&display_path);
+        }
+        cmd.spawn()
+            .map_err(|e| anyhow::anyhow!("启动 Finder 失败: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let open_dir = if resolved.is_file() {
+            resolved
+                .parent()
+                .map(format_path_for_explorer)
+                .unwrap_or(display_path)
+        } else {
+            display_path
+        };
+        std::process::Command::new("xdg-open")
+            .arg(&open_dir)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("启动系统文件管理器失败: {e}"))?;
+        Ok(())
+    }
 }

@@ -119,6 +119,7 @@ async fn live_test_room_22188468_record_repair_and_lossless_clip() {
         start_sec: 0.5,
         end_sec: 5.5,
         title: "直播间22188468_实测无损切片".to_string(),
+        output_dir: None,
     };
     let clip_res = run_lossless_clip(
         &ffmpeg,

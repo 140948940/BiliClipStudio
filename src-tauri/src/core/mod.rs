@@ -3,6 +3,7 @@
 pub mod ai_bridge;
 pub mod bili_auth;
 pub mod danmaku;
+pub mod danmaku_ass;
 pub mod ffmpeg;
 pub mod flv_repair;
 pub mod font_scanner;

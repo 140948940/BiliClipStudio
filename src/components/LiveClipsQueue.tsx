@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Button, Tooltip } from 'antd';
-import { ArrowRight, Copy, Film, MessageSquare, Trash2 } from 'lucide-react';
+import { ArrowRight, Copy, Film, FolderOpen, MessageSquare, Trash2 } from 'lucide-react';
 import { getTauriApiClient } from '../services/tauriApi';
 import type { LiveEventsSnapshot } from '../types/ipc';
 import type { ClipAsset } from '../types/project';
@@ -14,6 +14,7 @@ export interface LiveClipsQueueProps {
   activeRoomId: number | null;
   isRecording: boolean;
   onCopyPath: (path: string, label: string) => void;
+  onRevealInExplorer: (path: string) => void;
   onDeleteClip: (clipId: string, title: string) => void;
   onSendToSubtitle: (clipId: string, durationSec: number, fps: number) => void;
   onSeek: (sec: number) => void;
@@ -25,6 +26,7 @@ export function LiveClipsQueue({
   activeRoomId,
   isRecording,
   onCopyPath,
+  onRevealInExplorer,
   onDeleteClip,
   onSendToSubtitle,
   onSeek,
@@ -159,6 +161,7 @@ export function LiveClipsQueue({
                   style={{ fontSize: 10, color: STUDIO_TOKENS.textSecondary, marginBottom: 4 }}
                 >
                   房间 #{clip.roomId} · {clip.durationSec.toFixed(1)}s · {clip.width}×{clip.height}
+                  {clip.danmakuXmlPath ? ' · 含弹幕/SC' : ''}
                 </div>
                 <div
                   style={{
@@ -171,14 +174,22 @@ export function LiveClipsQueue({
                 >
                   保存路径：{clip.videoPath}
                 </div>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <Button
-                    size="small"
-                    icon={<Copy size={11} />}
-                    onClick={() => onCopyPath(clip.videoPath, '切片路径')}
-                  >
-                    复制
-                  </Button>
+                <div style={{ display: 'flex', gap: 4 }}>
+                  <Tooltip title="在资源管理器中打开切片">
+                    <Button
+                      size="small"
+                      icon={<FolderOpen size={11} />}
+                      data-testid={`open-clip-explorer-btn-${clip.clipId}`}
+                      onClick={() => onRevealInExplorer(clip.videoPath)}
+                    />
+                  </Tooltip>
+                  <Tooltip title="复制切片路径">
+                    <Button
+                      size="small"
+                      icon={<Copy size={11} />}
+                      onClick={() => onCopyPath(clip.videoPath, '切片路径')}
+                    />
+                  </Tooltip>
                   <Button
                     size="small"
                     style={{ flex: 1 }}
@@ -187,7 +198,7 @@ export function LiveClipsQueue({
                     data-testid={`send-to-subtitle-${clip.clipId}`}
                     onClick={() => onSendToSubtitle(clip.clipId, clip.durationSec, clip.fps)}
                   >
-                    送入字幕工作台识别
+                    送入字幕台
                   </Button>
                 </div>
               </div>

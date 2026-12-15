@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { App as AntdApp, Button, Input, Modal, Tabs, Tag } from 'antd';
-import { CheckCircle2, KeyRound, LogOut, QrCode, RefreshCw } from 'lucide-react';
+import { Alert, App as AntdApp, Button, Input, Modal, Tabs, Tag } from 'antd';
+import { CheckCircle2, KeyRound, LogOut, QrCode, RefreshCw, ShieldCheck } from 'lucide-react';
 import QRCode from 'qrcode';
 import { formatIpcError, getTauriApiClient } from '../services/tauriApi';
 import { useWorkspaceStore } from '../stores/useWorkspaceStore';
 import { STUDIO_TOKENS } from '../theme/antdTheme';
+import type { BiliCookieCheckResult } from '../types/ipc';
 
 /** B 站账号登录弹窗 Props。 */
 export interface BiliLoginModalProps {
@@ -24,6 +25,8 @@ export function BiliLoginModal({ open, onClose }: BiliLoginModalProps): JSX.Elem
   const [qrLoading, setQrLoading] = useState(false);
   const [cookieInput, setCookieInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [checkingCookie, setCheckingCookie] = useState(false);
+  const [cookieCheckResult, setCookieCheckResult] = useState<BiliCookieCheckResult | null>(null);
 
   const loadQrCode = useCallback(async (): Promise<void> => {
     setQrLoading(true);
@@ -101,11 +104,32 @@ export function BiliLoginModal({ open, onClose }: BiliLoginModalProps): JSX.Elem
     }
   };
 
+  const handleCheckCookieValid = async (): Promise<void> => {
+    setCheckingCookie(true);
+    try {
+      const res = await getTauriApiClient().checkBiliCookieValid();
+      setCookieCheckResult(res);
+      if (res.valid) {
+        setBiliAuth(res.auth);
+        message.success(res.message);
+      } else if (res.expired) {
+        message.warning(res.message);
+      } else {
+        message.info(res.message);
+      }
+    } catch (err) {
+      message.error(`检测 Cookie 状态失败：${formatIpcError(err)}`);
+    } finally {
+      setCheckingCookie(false);
+    }
+  };
+
   const handleLogout = async (): Promise<void> => {
     setSubmitting(true);
     try {
       const auth = await getTauriApiClient().logoutBili();
       setBiliAuth(auth);
+      setCookieCheckResult(null);
       setQrKey('');
       setQrImageUrl('');
       message.info('已退出 B 站账号并清除本地保存的 Cookie');
@@ -153,9 +177,40 @@ export function BiliLoginModal({ open, onClose }: BiliLoginModalProps): JSX.Elem
               {biliAuth.vipStatus === 1 ? '大会员' : '原画就绪'}
             </Tag>
           </div>
-          <Button danger icon={<LogOut size={13} />} loading={submitting} onClick={() => void handleLogout()}>
-            退出登录并清除本地 Cookie
-          </Button>
+
+          {cookieCheckResult && (
+            <Alert
+              type={cookieCheckResult.valid ? 'success' : 'error'}
+              showIcon
+              data-testid="bili-cookie-check-alert"
+              message={cookieCheckResult.message}
+              description={`检测时间：${cookieCheckResult.checkedAt}`}
+              action={
+                cookieCheckResult.expired ? (
+                  <Button size="small" type="primary" onClick={() => void handleLogout()}>
+                    重新登录
+                  </Button>
+                ) : undefined
+              }
+            />
+          )}
+
+          <div style={{ display: 'flex', gap: 8 }}>
+            <Button
+              type="primary"
+              ghost
+              icon={<ShieldCheck size={13} />}
+              loading={checkingCookie}
+              onClick={() => void handleCheckCookieValid()}
+              data-testid="check-bili-cookie-btn"
+              style={{ flex: 1 }}
+            >
+              检测 Cookie 是否过期
+            </Button>
+            <Button danger icon={<LogOut size={13} />} loading={submitting} onClick={() => void handleLogout()}>
+              退出登录
+            </Button>
+          </div>
         </div>
       ) : (
         <Tabs

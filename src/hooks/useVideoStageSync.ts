@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { usePlaybackStore } from '../stores/usePlaybackStore';
 
-/** 字幕工作台 `<video>` 实时播放控制器返回值。 */
+/** 字幕工作台 `<video>` 实时播放控制器返回值（支持倍速、快进/快退与音量控制）。 */
 export interface VideoStageSyncResult {
   isMuted: boolean;
+  volume: number;
+  playbackRate: number;
   togglePlay: () => void;
   seekTo: (sec: number) => void;
+  seekRelative: (deltaSec: number) => void;
   toggleMute: () => void;
+  setVolume: (vol: number) => void;
+  setPlaybackRate: (rate: number) => void;
 }
 
 /**
@@ -22,6 +27,9 @@ export function useVideoStageSync(
   fps: number,
 ): VideoStageSyncResult {
   const [isMuted, setIsMuted] = useState(false);
+  const [volume, setVolumeState] = useState(1);
+  const [playbackRate, setPlaybackRateState] = useState(1);
+  const playbackRateRef = useRef(1);
   const syncingFromVideoRef = useRef(false);
 
   // 1. 监听 isPlaying 与外部 currentTimeSec 变更，驱动真实 <video> 播放、暂停与精准 Seek
@@ -74,7 +82,7 @@ export function useVideoStageSync(
           state.setCurrentTime(video.currentTime);
           syncingFromVideoRef.current = false;
         } else {
-          const next = state.currentTimeSec + dt;
+          const next = state.currentTimeSec + dt * playbackRateRef.current;
           if (next >= state.durationSec) {
             state.setCurrentTime(state.durationSec);
             state.setPlaying(false);
@@ -100,6 +108,7 @@ export function useVideoStageSync(
       if (Number.isFinite(video.duration) && video.duration > 0) {
         usePlaybackStore.getState().setMediaMetrics(video.duration, fps);
       }
+      video.playbackRate = playbackRateRef.current;
     };
     const onPlay = (): void => {
       if (!usePlaybackStore.getState().isPlaying) {
@@ -156,6 +165,15 @@ export function useVideoStageSync(
     [videoRef, streamUrl],
   );
 
+  const seekRelative = useCallback(
+    (deltaSec: number) => {
+      const state = usePlaybackStore.getState();
+      const next = Math.min(state.durationSec, Math.max(0, state.currentTimeSec + deltaSec));
+      seekTo(next);
+    },
+    [seekTo],
+  );
+
   const toggleMute = useCallback(() => {
     const video = videoRef.current;
     if (!video) {
@@ -165,5 +183,45 @@ export function useVideoStageSync(
     setIsMuted(video.muted);
   }, [videoRef]);
 
-  return { isMuted, togglePlay, seekTo, toggleMute };
+  const setVolume = useCallback(
+    (vol: number) => {
+      const clamped = Math.min(1, Math.max(0, vol));
+      setVolumeState(clamped);
+      const video = videoRef.current;
+      if (!video) {
+        return;
+      }
+      video.volume = clamped;
+      if (clamped > 0 && video.muted) {
+        video.muted = false;
+        setIsMuted(false);
+      }
+    },
+    [videoRef],
+  );
+
+  const setPlaybackRate = useCallback(
+    (rate: number) => {
+      const clamped = Math.min(3, Math.max(0.25, rate));
+      playbackRateRef.current = clamped;
+      setPlaybackRateState(clamped);
+      const video = videoRef.current;
+      if (video) {
+        video.playbackRate = clamped;
+      }
+    },
+    [videoRef],
+  );
+
+  return {
+    isMuted,
+    volume,
+    playbackRate,
+    togglePlay,
+    seekTo,
+    seekRelative,
+    toggleMute,
+    setVolume,
+    setPlaybackRate,
+  };
 }
